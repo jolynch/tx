@@ -400,7 +400,16 @@ func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Write
 		recordFailure,
 	)
 	completed += completedNow
-	syncWorker, stopSync := fsync.StartSyncWorker(cfg.fsyncInterval, cfg.noSync, cfg.progressInterval, stderr, fsync.WithFaults(cfg.auth.faults))
+	// The mini-probe sizes the batches and the gentle fdatasync cap, so it runs
+	// before the sync worker starts.
+	var miniProbe tx.ProbeResponse
+	if len(pendingWork.files) > 0 {
+		if probe, probeErr := client.ProbeLink(context.Background(), tx.ProbeRequest{ProbeBytes: 1}); probeErr == nil {
+			miniProbe = probe
+		}
+	}
+	syncWorker, stopSync := fsync.StartSyncWorker(cfg.fsyncInterval, cfg.noSync, cfg.progressInterval, stderr,
+		fsync.WithFaults(cfg.auth.faults), fsync.WithMaxWorkers(tx.MaxSyncWorkers(miniProbe, loadStrategy)))
 	// renamed records that the staging tree became the target, so a sync
 	// failure names where the files are now.
 	renamed := false
@@ -470,10 +479,6 @@ func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Write
 	doneFiles.Store(priorFiles)
 
 	if len(pendingWork.files) > 0 {
-		var miniProbe tx.ProbeResponse
-		if probe, probeErr := client.ProbeLink(context.Background(), tx.ProbeRequest{ProbeBytes: 1}); probeErr == nil {
-			miniProbe = probe
-		}
 		rawLinkMbps := max(manifest.LinkMbps, miniProbe.LinkMbps)
 		effectiveLinkMbps := effectiveModeLinkMbps(loadStrategy, rawLinkMbps, tx.NormalizeGentleBWPct(miniProbe.GentleBWPct))
 		batchPlan := tx.ExplainBatchMaxBytes(

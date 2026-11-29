@@ -167,6 +167,15 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Performance
 
+- **Bound the fsync backlog below the descriptor limit.** Each file queued
+  for fdatasync holds a dup'd descriptor, so a slow disk can reach
+  `RLIMIT_NOFILE` and fail the next open or dial. Past a fraction of the
+  limit, `SyncOutput` could sync inline instead, slowing the download rather
+  than failing it.
+- **Feed the fdatasync pool per file.** Batching now only delays the pool:
+  workers idle while the next batch fills. Handing each file over on arrival,
+  deduped against queued and in-flight inodes, would start syncs sooner.
+  Measure on `ssd-small`.
 - **A SEND frame's offset escapes to the heap.** `go build -gcflags=-m
   ./internal/filexfer/ftcp/` reports `moved to heap: frameOffset` in
   `streamSendWindow` (send.go), one allocation per frame, because the

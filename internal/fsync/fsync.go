@@ -30,6 +30,19 @@ const (
 	fsyncProgressDurationWidth = 5
 )
 
+// The background fdatasync pool starts MinWorkers workers and adds one each
+// time the queue head waits growDelay with no worker free, up to its cap.
+// MaxWorkers is the default and largest cap; ext4 merges journal commits up
+// to a few hundred concurrent callers.
+const (
+	MinWorkers = 4
+	MaxWorkers = 256
+)
+
+// growDelay is about one fdatasync on a fast SSD: a head that waits longer
+// means every worker is stuck on the disk, not merely between requests.
+const growDelay = time.Millisecond
+
 // ErrSyncFailed marks stop's error when a background fdatasync failed: those
 // files may not be durable. ErrDrainIncomplete marks it when ctx ended the
 // drain first, so the durability of the files still queued is unknown.
@@ -59,7 +72,11 @@ type SyncWorker struct {
 type Option func(*options)
 
 type options struct {
-	faults *faults.Injector
+	faults     *faults.Injector
+	maxWorkers int
+	// fdatasync replaces the gated fdatasync call; tests set it to observe
+	// the pool's concurrency.
+	fdatasync func(*faults.Injector, int) error
 }
 
 // WithFaults gates the worker's syscalls behind inj; nil, the default,
@@ -68,11 +85,31 @@ func WithFaults(inj *faults.Injector) Option {
 	return func(o *options) { o.faults = inj }
 }
 
+// WithMaxWorkers caps how many background fdatasync calls may run at once.
+// Concurrent calls let the filesystem merge journal commits. n is clamped to
+// [1, MaxWorkers]; the default is MaxWorkers. Inline and disabled modes
+// ignore it.
+func WithMaxWorkers(n int) Option {
+	return func(o *options) { o.maxWorkers = n }
+}
+
+// withFdatasync replaces the gated fdatasync call; tests use it to observe
+// the pool.
+func withFdatasync(fn func(*faults.Injector, int) error) Option {
+	return func(o *options) { o.fdatasync = fn }
+}
+
+// clampWorkers limits n to [1, MaxWorkers].
+func clampWorkers(n int) int {
+	return min(max(n, 1), MaxWorkers)
+}
+
 func applyOptions(opts []Option) options {
-	var o options
+	o := options{maxWorkers: MaxWorkers, fdatasync: sysio.Fdatasync}
 	for _, opt := range opts {
 		opt(&o)
 	}
+	o.maxWorkers = clampWorkers(o.maxWorkers)
 	return o
 }
 
@@ -86,15 +123,19 @@ type SyncSnapshot struct {
 // StartSyncWorker starts a background sync worker. The returned stop function
 // must be called when the operation completes; it closes the enqueue path,
 // drains pending syncs until either the worker finishes or ctx is canceled, and
-// logs a summary to stderr. Stop returns an error wrapping ErrSyncFailed that
-// names the files a background batch failed to sync. A file's ACK precedes its
-// background sync, so this error is the only report of the failure. A drain
-// that ctx cuts short warns, and returns ErrDrainIncomplete joined with the
-// failures recorded before then.
+// logs a summary to stderr. When ctx ends the drain, the workers close the
+// descriptors still queued without syncing them, and stop still waits for
+// the in-flight calls to return and every worker to exit. Stop returns an
+// error wrapping ErrSyncFailed that names the files a background batch failed
+// to sync. A file's ACK precedes its background sync, so this error is the
+// only report of the failure. A drain that ctx cuts short warns, and returns
+// ErrDrainIncomplete joined with every recorded failure, including those of
+// the calls in flight at the cut.
 //
 // fsyncInterval controls behavior:
 //   - 0: inline fdatasync (the sync callback blocks until fdatasync completes)
-//   - >0: background batch fdatasync (enqueue to channel, batch every N bytes)
+//   - >0: background batch fdatasync (enqueue to channel, batch every N bytes),
+//     with a worker pool that grows under backlog up to WithMaxWorkers
 //   - <0: no per-file fdatasync
 //
 // If noSync is true, all per-file syncing is disabled and stop is a no-op.
@@ -110,7 +151,7 @@ func StartSyncWorker(fsyncInterval int64, noSync bool, progressInterval time.Dur
 		worker.inlineSync = true
 		return worker, noop
 	case fsyncInterval > 0:
-		worker.background = newBackgroundSyncer(fsyncInterval, stderr, o.faults)
+		worker.background = newBackgroundSyncer(fsyncInterval, stderr, o)
 		return worker, func(ctx context.Context) error { return worker.background.stop(ctx, progressInterval, stderr) }
 	default:
 		return worker, noop
@@ -198,14 +239,16 @@ func SyncfsDir(ctx context.Context, dir string, progressInterval time.Duration, 
 	start := time.Now()
 	done := make(chan error, 1)
 	// The goroutine owns fd: closing it here on a timeout could let a late
-	// syncfs run on a reused descriptor.
+	// syncfs run on a reused descriptor. The syncfs hook is read before it
+	// starts, so a late goroutine cannot call a hook a later test installed.
+	syncfs := loadSyncfsFunc()
 	go func() {
 		defer sysio.Close(fd)
 		if err := inj.Sys(faults.SysSyncfs); err != nil {
 			done <- err
 			return
 		}
-		done <- loadSyncfsFunc()(fd)
+		done <- syncfs(fd)
 	}()
 	finished := func(err error) error {
 		elapsed := time.Since(start).Round(time.Millisecond)
@@ -260,20 +303,35 @@ func loadSyncfsFunc() syncfsFuncType {
 }
 
 // backgroundSyncer moves fdatasync off the download→ack critical path. A single
-// reader goroutine drains dup'd file descriptors, forms batches, and dispatches
-// those batches to worker goroutines. The byte threshold expands with backlog
-// pressure up to a fraction of system memory (or an 8 GiB fallback cap when
-// memory size is unavailable), and a file-count cap bounds the number of
-// outstanding dup'd descriptors.
+// reader goroutine drains dup'd file descriptors, forms batches, dedupes each
+// batch by inode, and queues the distinct files for a pool of sync workers,
+// without ever waiting for one. The pool grows under backlog and never
+// shrinks. The byte threshold grows under backlog up to a fraction of system
+// memory (8 GiB if unknown), and a batch closes at 4096 files.
 type backgroundSyncer struct {
-	ch            chan syncRequest
-	done          chan struct{}
-	wg            sync.WaitGroup
+	ch   chan syncRequest
+	work chan syncRequest // to the pool of sync workers
+	done chan struct{}
+	// abort closes when stop's ctx ends the drain; workers then close the
+	// remaining descriptors without syncing them.
+	abort     chan struct{}
+	abortOnce sync.Once
+	// Only run adds to wg and waits on it, after it closes work, so no Add
+	// races the Wait. Only run writes started.
+	wg         sync.WaitGroup
+	maxWorkers int
+	started    atomic.Int64
+	fdatasync  func(*faults.Injector, int) error
+	seen       map[fileKey]struct{} // dedupe's per-batch set, reused
+	// logMu serializes stderr lines from the workers, the reader, and stop,
+	// since stderr need not be safe for concurrent use.
+	logMu         sync.Mutex
 	baseThreshold int64
 	maxThreshold  int64
 	maxBatchFiles int
 	synced        atomic.Int64
 	syncedFiles   atomic.Int64
+	abandoned     atomic.Int64 // files an aborted drain closed unsynced
 	pendingBytes  atomic.Int64
 	pendingFiles  atomic.Int64
 	peakBytes     atomic.Int64
@@ -290,6 +348,8 @@ type backgroundSyncer struct {
 	faults      *faults.Injector
 }
 
+type fileKey struct{ dev, ino uint64 }
+
 type syncRequest struct {
 	fd   int
 	size int64
@@ -297,79 +357,232 @@ type syncRequest struct {
 	path string
 }
 
-func newBackgroundSyncer(threshold int64, stderr io.Writer, inj *faults.Injector) *backgroundSyncer {
+func newBackgroundSyncer(threshold int64, stderr io.Writer, o options) *backgroundSyncer {
 	bs := &backgroundSyncer{
-		faults:        inj,
+		faults:        o.faults,
 		ch:            make(chan syncRequest, 1024),
+		work:          make(chan syncRequest),
 		done:          make(chan struct{}),
+		abort:         make(chan struct{}),
+		maxWorkers:    o.maxWorkers,
+		fdatasync:     o.fdatasync,
+		seen:          make(map[fileKey]struct{}),
 		baseThreshold: threshold,
 		maxThreshold:  maxAdaptiveThreshold(threshold),
 		maxBatchFiles: backgroundSyncMaxBatchFiles,
 	}
 	bs.currentBatch.Store(threshold)
 	bs.peakBatch.Store(threshold)
-	go bs.run(stderr)
+	go bs.run(bs.logWriter(stderr))
 	return bs
 }
 
+// startWorker adds one worker that drains bs.work until run closes it,
+// which run does only after its last batch. Only run calls it.
+func (bs *backgroundSyncer) startWorker(stderr io.Writer) {
+	bs.started.Add(1)
+	bs.wg.Go(func() {
+		for req := range bs.work {
+			bs.syncOne(req, stderr)
+		}
+	})
+}
+
+// lockedWriter serializes writes to w under mu.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// logWriter returns stderr wrapped so the workers, the reader, and stop
+// write whole lines without interleaving.
+func (bs *backgroundSyncer) logWriter(stderr io.Writer) io.Writer {
+	if stderr == nil {
+		return io.Discard
+	}
+	return &lockedWriter{mu: &bs.logMu, w: stderr}
+}
+
+// run forms batches from bs.ch and feeds their distinct inodes to the
+// workers through its own FIFO. It selects on both the next request and a
+// free worker, so it never waits on a disk flush, and neither does
+// SyncOutput. It starts min(MinWorkers, maxWorkers) workers and adds one
+// whenever the queue head has waited growDelay for a worker, up to the cap.
+//
+// The backlog is unbounded: each queued file holds a dup'd descriptor until
+// its sync finishes, so RLIMIT_NOFILE is the ceiling.
 func (bs *backgroundSyncer) run(stderr io.Writer) {
 	defer close(bs.done)
-	var batch []syncRequest
+	for range min(MinWorkers, bs.maxWorkers) {
+		bs.startWorker(stderr)
+	}
+	var batch, queue []syncRequest
 	var batchBytes int64
-	for req := range bs.ch {
-		batch = append(batch, req)
-		batchBytes += req.size
-		threshold := adaptiveThreshold(bs.baseThreshold, bs.pendingBytes.Load(), bs.maxThreshold)
-		bs.updateBatchThreshold(threshold, stderr)
-		if batchBytes >= threshold || len(batch) >= bs.maxBatchFiles {
-			// Alias to prevent closure
-			batchToSync := batch
-			bs.wg.Go(func() {
-				bs.syncBatch(batchToSync, stderr)
-			})
-			bs.updateBatchThreshold(adaptiveThreshold(bs.baseThreshold, bs.pendingBytes.Load(), bs.maxThreshold), nil)
-			batch = nil
-			batchBytes = 0
+	head := 0 // queue[head:] waits for a worker
+	in, abort := bs.ch, bs.abort
+	// grow is armed while a head waits and the pool is below its cap. A
+	// handoff stops it, so it fires only for a head no worker took within
+	// growDelay; new input does not re-arm it.
+	grow := time.NewTimer(growDelay)
+	grow.Stop()
+	defer grow.Stop()
+	armed := false
+	for in != nil || head < len(queue) {
+		var out chan<- syncRequest
+		var next syncRequest
+		if head < len(queue) {
+			out, next = bs.work, queue[head]
+		}
+		canGrow := out != nil && bs.started.Load() < int64(bs.maxWorkers)
+		switch {
+		case canGrow && !armed:
+			grow.Reset(growDelay)
+			armed = true
+		case !canGrow && armed:
+			grow.Stop()
+			armed = false
+		}
+		var growC <-chan time.Time
+		if armed {
+			growC = grow.C
+		}
+		select {
+		case req, ok := <-in:
+			if !ok {
+				in = nil
+				queue = bs.dedupe(batch, queue)
+				batch = batch[:0]
+				continue
+			}
+			batch = append(batch, req)
+			batchBytes += req.size
+			threshold := adaptiveThreshold(bs.baseThreshold, bs.pendingBytes.Load(), bs.maxThreshold)
+			bs.updateBatchThreshold(threshold, stderr)
+			if batchBytes >= threshold || len(batch) >= bs.maxBatchFiles {
+				queue = bs.dedupe(batch, queue)
+				bs.updateBatchThreshold(adaptiveThreshold(bs.baseThreshold, bs.pendingBytes.Load(), bs.maxThreshold), nil)
+				batch = batch[:0]
+				batchBytes = 0
+			}
+		case out <- next:
+			if armed {
+				// The next head starts its own wait.
+				grow.Stop()
+				armed = false
+			}
+			queue[head] = syncRequest{}
+			head++
+			queue, head = compactQueue(queue, head)
+		case <-growC:
+			// The new worker takes the head on the next pass.
+			armed = false
+			bs.startWorker(stderr)
+		case <-abort:
+			// stop gave up on the drain: close what still waits unsynced.
+			abort = nil
+			for _, req := range queue[head:] {
+				bs.abandon(req)
+			}
+			clear(queue)
+			queue, head = queue[:0], 0
 		}
 	}
-	if len(batch) > 0 {
-		// Alias to prevent closure
-		batchToSync := batch
-		bs.wg.Go(func() {
-			bs.syncBatch(batchToSync, stderr)
-		})
-	}
+	close(bs.work)
 	bs.wg.Wait()
 	// Reset currentBatch after all async workers drain so stop() reports the
 	// steady-state threshold rather than the last backlog-inflated value.
 	bs.updateBatchThreshold(adaptiveThreshold(bs.baseThreshold, bs.pendingBytes.Load(), bs.maxThreshold), nil)
 }
 
-func (bs *backgroundSyncer) syncBatch(batch []syncRequest, stderr io.Writer) {
-	type fileKey struct{ dev, ino uint64 }
-	seen := make(map[fileKey]bool, len(batch))
+// compactQueue reuses queue's backing array: it empties a drained queue, and
+// moves the waiting tail to the front once the consumed head is the larger
+// part, so the FIFO's memory tracks its backlog without allocating per
+// request.
+func compactQueue(queue []syncRequest, head int) ([]syncRequest, int) {
+	if head == len(queue) {
+		return queue[:0], 0
+	}
+	if head >= 1024 && 2*head >= len(queue) {
+		n := copy(queue, queue[head:])
+		clear(queue[n:])
+		return queue[:n], 0
+	}
+	return queue, head
+}
+
+// dedupe appends each distinct inode of batch to queue and closes descriptors
+// whose inode the batch already syncs. After an abort it closes them all
+// unsynced.
+func (bs *backgroundSyncer) dedupe(batch, queue []syncRequest) []syncRequest {
+	clear(bs.seen)
+	aborted := false
+	select {
+	case <-bs.abort:
+		aborted = true
+	default:
+	}
 	for _, req := range batch {
+		if aborted {
+			bs.abandon(req)
+			continue
+		}
 		// Dedupe by inode when fstat works; without it, sync the descriptor
 		// anyway rather than skip a file that may share no inode.
 		dev, ino, statErr := sysio.FileID(bs.faults, req.fd)
 		key := fileKey{dev, ino}
-		if statErr != nil || !seen[key] {
-			// No retry: after a failed fdatasync the kernel may have dropped
-			// the dirty pages, so a second call can succeed without the data.
-			if err := fdatasync(bs.faults, req.fd); err != nil {
-				bs.recordFailure(req.id, req.path)
-				fmt.Fprintf(stderr, "background fdatasync: %s: %v\n", req.path, err)
+		if statErr == nil {
+			if _, dup := bs.seen[key]; dup {
+				// The inode's first descriptor syncs it.
+				bs.finish(req)
+				continue
 			}
-			if statErr == nil {
-				seen[key] = true
-			}
+			bs.seen[key] = struct{}{}
 		}
-		sysio.Close(req.fd)
-		bs.pendingBytes.Add(-req.size)
-		bs.pendingFiles.Add(-1)
-		bs.synced.Add(req.size)
-		bs.syncedFiles.Add(1)
+		queue = append(queue, req)
 	}
+	return queue
+}
+
+// syncOne syncs and closes one queued descriptor. After an abort it closes
+// the descriptor without syncing it: stop has already reported that the
+// drain ended early.
+func (bs *backgroundSyncer) syncOne(req syncRequest, stderr io.Writer) {
+	select {
+	case <-bs.abort:
+		bs.abandon(req)
+		return
+	default:
+	}
+	// No retry: after a failed fdatasync the kernel may have dropped the
+	// dirty pages, so a second call can succeed without the data.
+	if err := bs.fdatasync(bs.faults, req.fd); err != nil {
+		bs.recordFailure(req.id, req.path)
+		fmt.Fprintf(stderr, "background fdatasync: %s: %v\n", req.path, err)
+	}
+	bs.finish(req)
+}
+
+// abandon closes a descriptor that an aborted drain will not sync. It removes
+// the file from the pending counts and counts it as abandoned, not synced.
+func (bs *backgroundSyncer) abandon(req syncRequest) {
+	sysio.Close(req.fd)
+	bs.pendingBytes.Add(-req.size)
+	bs.pendingFiles.Add(-1)
+	bs.abandoned.Add(1)
+}
+
+func (bs *backgroundSyncer) finish(req syncRequest) {
+	sysio.Close(req.fd)
+	bs.pendingBytes.Add(-req.size)
+	bs.pendingFiles.Add(-1)
+	bs.synced.Add(req.size)
+	bs.syncedFiles.Add(1)
 }
 
 func (bs *backgroundSyncer) recordFailure(id uint64, path string) {
@@ -431,10 +644,12 @@ func (bs *backgroundSyncer) stop(ctx context.Context, progressInterval time.Dura
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	stderr = bs.logWriter(stderr)
 	close(bs.ch)
 	start := time.Now()
 	elapsed, err := waitForBackgroundSyncDrain(ctx, bs.done, bs.snapshot, progressInterval, stderr, start)
 	if err != nil {
+		bs.abortOnce.Do(func() { close(bs.abort) })
 		snap := bs.snapshot()
 		msg := fmt.Sprintf("background-fsync: drain canceled after %s: %v pending=%s/%d files synced=%s",
 			elapsed.Round(time.Millisecond),
@@ -443,9 +658,13 @@ func (bs *backgroundSyncer) stop(ctx context.Context, progressInterval time.Dura
 			snap.PendingFiles,
 			encoding.HumanBytes(snap.SyncedBytes))
 		fmt.Fprintln(stderr, "WARNING: "+msg)
+		// The syncs in flight finish and their workers exit; the queued
+		// files are closed unsynced. A process cannot exit while a thread
+		// is inside fdatasync, so this wait adds no new hang.
+		<-bs.done
 		return errors.Join(bs.failedErr(), &markedError{msg: msg, mark: ErrDrainIncomplete})
 	}
-	fmt.Fprintf(stderr, "background-fsync: drained in %s, synced=%s pending=%s/%d files peak=%s/%d files batch=%s peak-batch=%s cap=%s\n",
+	fmt.Fprintf(stderr, "background-fsync: drained in %s, synced=%s pending=%s/%d files peak=%s/%d files batch=%s peak-batch=%s cap=%s workers=%d\n",
 		elapsed.Round(time.Millisecond),
 		encoding.HumanBytes(bs.synced.Load()),
 		encoding.HumanBytes(bs.pendingBytes.Load()),
@@ -454,7 +673,8 @@ func (bs *backgroundSyncer) stop(ctx context.Context, progressInterval time.Dura
 		bs.peakFiles.Load(),
 		encoding.HumanBytes(bs.currentBatch.Load()),
 		encoding.HumanBytes(bs.peakBatch.Load()),
-		encoding.HumanBytes(bs.maxThreshold))
+		encoding.HumanBytes(bs.maxThreshold),
+		bs.started.Load())
 	return bs.failedErr()
 }
 

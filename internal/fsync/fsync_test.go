@@ -112,21 +112,6 @@ func TestSyncOutputBackgroundDupFallbackReturnsError(t *testing.T) {
 	}
 }
 
-func TestSyncfsDirCanceledContextReturnsPromptly(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	start := time.Now()
-	var stderr bytes.Buffer
-	SyncfsDir(ctx, t.TempDir(), time.Second, &stderr)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("SyncfsDir took %s, want prompt return", elapsed)
-	}
-	if got := stderr.String(); !strings.Contains(got, "syncfs:") && !strings.Contains(got, "WARNING: syncfs") {
-		t.Fatalf("SyncfsDir log = %q, want syncfs log output", got)
-	}
-}
-
 func TestBackgroundSyncDrainHeartbeatsWhileWaiting(t *testing.T) {
 	done := make(chan struct{})
 	var stderr bytes.Buffer
@@ -207,48 +192,6 @@ func TestBackgroundSyncDrainStopsOnContextCancel(t *testing.T) {
 	}
 	if got := stderr.String(); got != "" {
 		t.Fatalf("heartbeat output = %q, want no heartbeat before cancellation", got)
-	}
-}
-
-func TestSyncfsDirHeartbeatsWhileWaiting(t *testing.T) {
-	prevSyncfs := loadSyncfsFunc()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	syncfsFunc.Store(syncfsFuncType(func(fd int) error {
-		close(started)
-		<-release
-		return nil
-	}))
-	defer func() {
-		syncfsFunc.Store(prevSyncfs)
-	}()
-
-	var stderr bytes.Buffer
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		SyncfsDir(context.Background(), t.TempDir(), 10*time.Millisecond, &stderr)
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for syncfs to start")
-	}
-	time.Sleep(25 * time.Millisecond)
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for SyncfsDir to return")
-	}
-
-	got := stderr.String()
-	if !strings.Contains(got, "final-syncfs:") || !strings.Contains(got, "waiting") {
-		t.Fatalf("SyncfsDir output = %q, want waiting heartbeat", got)
-	}
-	if !strings.Contains(got, "outstanding=0 files") {
-		t.Fatalf("SyncfsDir output = %q, want outstanding file count", got)
 	}
 }
 
@@ -666,82 +609,6 @@ func TestStopDrainCutShort(t *testing.T) {
 	})
 }
 
-// TestSyncfsDirReturnsError checks SyncfsDir returns nil only when syncfs
-// completes: a failed syncfs, a timeout, and a cancellation each return an
-// error, whether or not it reports progress while waiting. A blocked syncfs
-// stands in for a slow one, so the context always ends first.
-func TestSyncfsDirReturnsError(t *testing.T) {
-	prev := loadSyncfsFunc()
-	defer syncfsFunc.Store(prev)
-	for _, progress := range []time.Duration{0, 5 * time.Millisecond} {
-		t.Run(fmt.Sprintf("progress=%s", progress), func(t *testing.T) {
-			t.Run("healthy", func(t *testing.T) {
-				syncfsFunc.Store(prev)
-				inj := faults.New(faults.Config{Seed: 1})
-				if err := SyncfsDir(context.Background(), t.TempDir(), progress, io.Discard, WithFaults(inj)); err != nil {
-					t.Fatalf("SyncfsDir = %v, want nil", err)
-				}
-			})
-			t.Run("injected failure", func(t *testing.T) {
-				syncfsFunc.Store(prev)
-				inj := faults.New(faults.Config{Seed: 1, Specs: map[faults.Family]string{faults.FamilySys: "syncfs.fail=1"}})
-				var stderr bytes.Buffer
-				if err := SyncfsDir(context.Background(), t.TempDir(), progress, &stderr, WithFaults(inj)); err == nil {
-					t.Fatalf("SyncfsDir = nil after syncfs failed; stderr %q", stderr.String())
-				}
-				if !strings.Contains(stderr.String(), "filesystem sync failed") {
-					t.Fatalf("SyncfsDir output = %q, want the failure on stderr", stderr.String())
-				}
-			})
-			t.Run("slow failure", func(t *testing.T) {
-				// The error arrives after a progress tick, when progress is on.
-				syncfsFunc.Store(syncfsFuncType(func(int) error {
-					time.Sleep(20 * time.Millisecond)
-					return syscall.EIO
-				}))
-				if err := SyncfsDir(context.Background(), t.TempDir(), progress, io.Discard); err == nil {
-					t.Fatal("SyncfsDir = nil after syncfs returned EIO")
-				}
-			})
-			for _, tc := range []struct {
-				name string
-				ctx  func() (context.Context, context.CancelFunc)
-				want string
-			}{
-				{"expired", func() (context.Context, context.CancelFunc) {
-					return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-				}, "timed out"},
-				{"times out waiting", func() (context.Context, context.CancelFunc) {
-					return context.WithTimeout(context.Background(), 30*time.Millisecond)
-				}, "timed out"},
-				{"canceled", func() (context.Context, context.CancelFunc) {
-					ctx, cancel := context.WithCancel(context.Background())
-					cancel()
-					return ctx, cancel
-				}, "canceled"},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					release := make(chan struct{})
-					defer close(release)
-					syncfsFunc.Store(syncfsFuncType(func(int) error {
-						<-release
-						return nil
-					}))
-					ctx, cancel := tc.ctx()
-					defer cancel()
-					var stderr bytes.Buffer
-					if err := SyncfsDir(ctx, t.TempDir(), progress, &stderr); err == nil {
-						t.Fatalf("SyncfsDir = nil though its context ended first; stderr %q", stderr.String())
-					}
-					if got := stderr.String(); !strings.Contains(got, "WARNING: final-syncfs") || !strings.Contains(got, tc.want) {
-						t.Fatalf("SyncfsDir output = %q, want a WARNING saying %q", got, tc.want)
-					}
-				})
-			}
-		})
-	}
-}
-
 // TestStopReturnsNilWithoutBackgroundSyncer checks the modes with no
 // background syncer return a stop that reports nothing, even when every
 // fdatasync fails: inline sync returns its error from the callback instead,
@@ -812,39 +679,14 @@ func TestSyncOutputInjectedFailure(t *testing.T) {
 	}
 }
 
-func TestSyncfsDirInjectedFailureSkipsSync(t *testing.T) {
-	prev := loadSyncfsFunc()
-	defer syncfsFunc.Store(prev)
-	var calls atomic.Int64
-	syncfsFunc.Store(syncfsFuncType(func(int) error {
-		calls.Add(1)
-		return nil
-	}))
-	inj := faults.New(faults.Config{Seed: 1, Specs: map[faults.Family]string{faults.FamilySys: "syncfs.fail=1"}})
-	var stderr bytes.Buffer
-	SyncfsDir(context.Background(), t.TempDir(), 0, &stderr, WithFaults(inj))
-	if calls.Load() != 0 {
-		t.Fatal("syncfs ran after its gate failed")
-	}
-	if !strings.Contains(stderr.String(), "filesystem sync failed") {
-		t.Fatalf("SyncfsDir output = %q, want failure", stderr.String())
-	}
-	if got := inj.Counts().Sys[faults.SysSyncfs]; got != 1 {
-		t.Fatalf("syncfs gate asked %d times, want 1", got)
-	}
-}
-
-func TestDefaultSyncfsRejectsInvalidDescriptor(t *testing.T) {
-	if err := loadSyncfsFunc()(-1); !errors.Is(err, syscall.EBADF) {
-		t.Fatalf("default syncfs(-1) = %v, want EBADF", err)
-	}
-}
-
 func TestBackgroundSyncBatchDeduplicatesAndCloses(t *testing.T) {
-	for _, injected := range []bool{false, true} {
-		t.Run(fmt.Sprint(injected), func(t *testing.T) {
+	for _, tc := range []struct {
+		injected bool
+		workers  int
+	}{{false, 1}, {true, 1}, {true, 4}} {
+		t.Run(fmt.Sprintf("injected=%t/workers=%d", tc.injected, tc.workers), func(t *testing.T) {
 			var inj *faults.Injector
-			if injected {
+			if tc.injected {
 				inj = faults.New(faults.Config{Seed: 1})
 			}
 			f, err := os.CreateTemp(t.TempDir(), "out")
@@ -852,7 +694,10 @@ func TestBackgroundSyncBatchDeduplicatesAndCloses(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			bs := &backgroundSyncer{faults: inj}
+			bs := &backgroundSyncer{faults: inj, work: make(chan syncRequest), maxWorkers: tc.workers, fdatasync: fdatasync, seen: map[fileKey]struct{}{}}
+			for range tc.workers {
+				bs.startWorker(io.Discard)
+			}
 			var batch []syncRequest
 			for range 2 {
 				fd, err := syscall.Dup(int(f.Fd()))
@@ -863,7 +708,11 @@ func TestBackgroundSyncBatchDeduplicatesAndCloses(t *testing.T) {
 			}
 			bs.pendingBytes.Store(6)
 			bs.pendingFiles.Store(2)
-			bs.syncBatch(batch, io.Discard)
+			for _, req := range bs.dedupe(batch, nil) {
+				bs.work <- req
+			}
+			close(bs.work)
+			bs.wg.Wait()
 			for _, req := range batch {
 				var stat syscall.Stat_t
 				if err := syscall.Fstat(req.fd, &stat); !errors.Is(err, syscall.EBADF) {
@@ -890,7 +739,10 @@ func TestBackgroundSyncBatchDeduplicatesAndCloses(t *testing.T) {
 // maxReportedSyncFailures paths.
 func TestBackgroundSyncFailedListsEveryID(t *testing.T) {
 	inj := faults.New(faults.Config{Seed: 1, Specs: map[faults.Family]string{faults.FamilySys: "fdatasync.fail=1"}})
-	worker, stop := StartSyncWorker(1<<30, false, 0, io.Discard, WithFaults(inj))
+	// Eight workers report failures concurrently into a writer that is not
+	// safe for concurrent use; -race catches unserialized lines.
+	var stderr bytes.Buffer
+	worker, stop := StartSyncWorker(1<<30, false, 0, &stderr, WithFaults(inj), WithMaxWorkers(8))
 	dir := t.TempDir()
 	syncFile := func(id uint64, path string) {
 		t.Helper()
@@ -936,6 +788,10 @@ func TestBackgroundSyncFailedListsEveryID(t *testing.T) {
 	if c := strings.Count(err.Error(), "out-"); c != maxReportedSyncFailures {
 		t.Fatalf("stop() error names %d paths, want %d: %v", c, maxReportedSyncFailures, err)
 	}
+	// One line per failed descriptor, each whole: n files plus the window.
+	if c := strings.Count("\n"+stderr.String(), "\nbackground fdatasync: "); c != n+1 {
+		t.Fatalf("stderr has %d failure lines, want %d:\n%s", c, n+1, stderr.String())
+	}
 }
 
 // TestRecordFailureMemoryBound records 1,000,000 distinct failed IDs through
@@ -946,7 +802,8 @@ func TestBackgroundSyncFailedListsEveryID(t *testing.T) {
 // directly: driving a million real fdatasync calls is too slow.
 func TestRecordFailureMemoryBound(t *testing.T) {
 	const n = 1_000_000
-	bs := newBackgroundSyncer(1<<30, io.Discard, nil)
+	bs := newBackgroundSyncer(1<<30, io.Discard, applyOptions(nil))
+	defer bs.stop(context.Background(), 0, io.Discard)
 	heap := func() uint64 {
 		runtime.GC()
 		var m runtime.MemStats

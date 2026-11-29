@@ -484,19 +484,29 @@ by `--fsync-interval` (default 512 MiB).
 After each file's writes complete, the file descriptor is `dup()`'d and enqueued
 to a background channel along with its written byte count. A reader goroutine
 accumulates requests; when the accumulated bytes reach the threshold (512 MiB by
-default, raised under backlog) or 4096 files, it spawns a worker goroutine that:
+default, raised under backlog) or 4096 files, it takes the batch and:
 
 1. Groups requests by `(dev, ino)` via `fstat` — hardlinked files are synced
    once. A descriptor whose `fstat` fails is synced on its own.
-2. Calls `fdatasync` on each unique inode.
-3. Closes the dup'd file descriptors.
+2. Queues each unique inode for a pool of workers that call `fdatasync` and
+   close the descriptor. The reader never waits for a worker.
 
-Because the sync callback returns immediately after enqueue, the download and
-ACK path is never blocked by disk flushes. The cost is that a file's ACK
-precedes its sync. A failed `fdatasync` is not retried, since after an `EIO`
-the kernel may have dropped the dirty pages and a second call can succeed
-without the data. Instead, `tx recv copy` and `tx recv get` finish the
-transfer, then exit 1 and name the files that failed to sync.
+Concurrent `fdatasync` calls let ext4 merge journal commits, so a pool syncs
+small files far faster than one caller. The pool starts with 4 workers and
+adds one each time the next queued file waits 1 ms with no free worker, up to
+its cap: 256 in fast mode, and the gentle connection budget (at least 4) in
+gentle mode (`tx.MaxSyncWorkers`). It sizes itself from the receiver's own
+disk, not the sender's probe, and never shrinks. Stop always waits for every
+worker to exit; if the stop timeout cuts the drain short, the syncs in flight
+finish and the queued files are closed unsynced.
+
+The download and ACK path never blocks on disk flushes, so a file's ACK
+precedes its sync. The backlog is unbounded: each queued file holds a dup'd
+descriptor, so `RLIMIT_NOFILE` is the ceiling. A failed `fdatasync` is not
+retried, since after an `EIO` the kernel may have dropped the dirty pages and
+a second call can succeed without the data. Instead, `tx recv copy` and
+`tx recv get` finish the transfer, then exit 1 and name the files that failed
+to sync.
 
 ### Inline fdatasync
 
