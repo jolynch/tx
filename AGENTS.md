@@ -206,12 +206,14 @@ go run ./cmd/tx-bench local -s 256MiB -n 1
 
 - Root package (`client.go`, `client_tcp.go`, `client_pool.go`): public
   `tx.Client`, requests, responses, metrics, TCP transport, and the data and
-  control connection pools.
+  control connection pools. `manifest_parse.go` parses FM/1 manifests as
+  they stream and hands each entry to `GetManifestRequest.OnEntry`.
 - `cmd/tx`: binary entry point for `send` and `recv`.
 - `cmd/tx-bench`: the benchmark harness binary (`prep`, `remote send-tree`,
   `remote recv-copy`, `local`, `report`, `suite`); see the tx-bench docs.
 - `internal/cmd/filexfercli`: recv-side copy/get/status orchestration, remote
-  transfers, resume/sync, and daemonless local copies.
+  transfers, resume/sync, and daemonless local copies. `precreate.go`
+  creates a fresh copy's empty files while the manifest streams.
 - `internal/cliflags`: shared flags, short/long aliases, repeatable strings,
   and progress target resolution.
 - `internal/filexfer/ftcp`: server, parser, FTCP handlers, and `Deps` boundary.

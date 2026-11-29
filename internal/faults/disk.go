@@ -17,6 +17,9 @@ const (
 	SiteCXSUMRead
 	SiteVerifyRead
 	SiteOutputWrite
+	// SitePrecreate is the receiver's best-effort creation of empty
+	// destination files while the manifest streams.
+	SitePrecreate
 	siteCount
 )
 

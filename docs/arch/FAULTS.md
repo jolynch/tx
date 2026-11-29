@@ -34,7 +34,7 @@ read or write.
 | Accept      | `AcceptErr` and `Busy` gates        | every server accept; busy only where auth is required        |
 | Requests    | `DelayRequest`, `DupRequest`        | every client request; every ACK                              |
 | Responses   | `LoseResponse` gate                 | every server command                                         |
-| File opens  | `OpenErr` gate                      | SEND and CXSUM, before `Deps.OpenFileRef`                    |
+| File opens  | `OpenErr` gate                      | SEND and CXSUM, before `Deps.OpenFileRef`; client pre-create |
 | File reads  | `WrapReaderAt`                      | SEND buffered frames, CXSUM, client `--verify`               |
 | File writes | `WrapWriter`                        | client download outputs (`openDownloadOutput`)               |
 | Syscalls    | `internal/sysio`, `Sys`, and syscall wrappers | see below                                           |
