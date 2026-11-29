@@ -4653,6 +4653,69 @@ func noPrecreators(t *testing.T) {
 // and checks the pre-created files end up with their source contents and
 // metadata, through both a plain run and one whose every pre-create open
 // fails, which the data path must make up for.
+// TestRunCLICopyRepairsStaleRoot checks that a copy into a destination whose
+// files all match still repairs a root directory whose mode or mtime drifted,
+// as a run whose directory metadata step failed leaves it. The root is not
+// among the manifest's entries, so the delta alone never sees it.
+func TestRunCLICopyRepairsStaleRoot(t *testing.T) {
+	for _, env := range []string{faults.EnvSeed, faults.EnvProfile, faults.EnvNet, faults.EnvMsg, faults.EnvDisk, faults.EnvSys} {
+		t.Setenv(env, "")
+	}
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcTime := time.Unix(1_600_000_000, 0)
+	if err := os.Chtimes(src, srcTime, srcTime); err != nil {
+		t.Fatal(err)
+	}
+	addr, _, _ := startRealCLIServer(t, src, 0)
+	dst := filepath.Join(t.TempDir(), "dst")
+	copyArgs := []string{"copy", "-y", "--progress=false", "--skip-fsync", "--verify", "meta", "tx://" + addr + "/", dst}
+	var stdout, stderr bytes.Buffer
+	if code := RunCLI(copyArgs, &stdout, &stderr); code != 0 {
+		t.Fatalf("first copy exit %d: %s", code, stderr.String())
+	}
+	for _, tc := range []struct {
+		name  string
+		drift func(t *testing.T)
+	}{
+		{"mtime", func(t *testing.T) {
+			if err := os.Chtimes(dst, time.Now(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mode", func(t *testing.T) {
+			if err := os.Chmod(dst, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.drift(t)
+			stdout.Reset()
+			stderr.Reset()
+			if code := RunCLI(copyArgs, &stdout, &stderr); code != 0 {
+				t.Fatalf("copy after root drift exit %d: %s", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "reapplied the root directory's mode and mtime") {
+				t.Fatalf("copy did not report repairing the root: %s", stderr.String())
+			}
+			want, err := os.Lstat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.Lstat(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.ModTime().Equal(want.ModTime()) || got.Mode() != want.Mode() {
+				t.Fatalf("root is mode %v mtime %v, want mode %v mtime %v", got.Mode(), got.ModTime(), want.Mode(), want.ModTime())
+			}
+		})
+	}
+}
+
 func TestRunCLICopyPrecreatesDestination(t *testing.T) {
 	for _, env := range []string{faults.EnvSeed, faults.EnvProfile, faults.EnvNet, faults.EnvMsg, faults.EnvDisk, faults.EnvSys} {
 		t.Setenv(env, "")
