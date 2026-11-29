@@ -971,6 +971,53 @@ func TestRunCLIStartDownloadsAll(t *testing.T) {
 	}
 }
 
+// TestOpenDownloadOutputFromZeroEmptiesFile checks that a write from offset
+// 0 replaces whatever the destination held, now that it truncates only a
+// non-empty file instead of opening with O_TRUNC.
+func TestOpenDownloadOutputFromZeroEmptiesFile(t *testing.T) {
+	syncWorker, stopSync := fsync.StartSyncWorker(-1, true, time.Second, io.Discard)
+	defer stopSync(context.Background())
+	for _, tc := range []struct {
+		name string
+		prev []byte // nil: no file
+	}{
+		{"missing", nil},
+		{"empty", []byte{}},
+		{"shorter", []byte("x")},
+		{"longer", []byte("previous contents, longer than the new ones")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "f.bin")
+			if tc.prev != nil {
+				if err := os.WriteFile(dest, tc.prev, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entry := tx.ManifestEntry{ID: 1, Size: 3, Path: "f.bin"}
+			w, syncFn, err := openDownloadOutput(entry, 0, dest, nil, syncWorker, nil)
+			if err != nil {
+				t.Fatalf("openDownloadOutput: %v", err)
+			}
+			if _, err := io.WriteString(w, "new"); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := syncFn(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "new" {
+				t.Fatalf("contents = %q, want %q", got, "new")
+			}
+		})
+	}
+}
+
 func TestPartialSplitDownloadPersistsAndResumesWithoutRedownloading(t *testing.T) {
 	tmp := t.TempDir()
 	outRoot := filepath.Join(tmp, "dst")
