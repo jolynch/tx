@@ -176,6 +176,26 @@ instead of widening the current change; remove an entry when it ships.
   workers idle while the next batch fills. Handing each file over on arrival,
   deduped against queued and in-flight inodes, would start syncs sooner.
   Measure on `ssd-small`.
+
+- **Build `Manifest.EntryByID`'s index once.** Every connection builds its
+  own at the start of the data phase (client.go): about 93 times, 0.6 to
+  0.8 core-s, for a 131k-entry manifest. Use a `sync.Once` or build it at
+  parse time.
+- **Read large directories in batches during the manifest walk.**
+  `filepath.WalkDir` reads and sorts a whole directory before yielding: about
+  0.1 s for 131k files. `File.ReadDir(n)` batches would stream sooner, at the
+  cost of name order within a directory, which FM/1 and SYNC do not need.
+- **Stream the page-cache pre-pass.** With `cache-map=send`,
+  `pagecache.LoadDirectory` scans the whole tree before the first manifest
+  entry. Probing each file as the walk reaches it would remove that delay.
+- **Let pre-creation finish its queue.** Pre-creation stops when the manifest
+  fetch ends, skipping queued entries, and drops entries when its queue is
+  full. Draining into the data phase could create more files ahead of their
+  data. Measure on `ssd-small`.
+- **Stream the manifest writes too.** `SaveManifest`, and SYNC's encoding of
+  the old manifest, marshal the whole manifest at once. Marshaling through
+  streaming writers would drop both full copies.
+
 - **A SEND frame's offset escapes to the heap.** `go build -gcflags=-m
   ./internal/filexfer/ftcp/` reports `moved to heap: frameOffset` in
   `streamSendWindow` (send.go), one allocation per frame, because the

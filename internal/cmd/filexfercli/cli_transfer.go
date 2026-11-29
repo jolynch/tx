@@ -28,6 +28,9 @@ type transferArgs struct {
 	stats        *txstats.Recorder
 	// client is the copy's shared client; nil makes the phase build its own.
 	client *tx.Client
+	// precreate creates empty destination files in a fresh staging
+	// directory while the manifest streams (see precreator).
+	precreate bool
 }
 
 func runTransferCLI(serverURL string, args []string, stdout io.Writer, stderr io.Writer) int {
@@ -168,6 +171,21 @@ func runTransfer(serverURL string, cfg transferArgs, stdout io.Writer, stderr io
 			)
 		}
 	}()
+	var pre *precreator
+	var onEntry func(tx.ManifestEntry)
+	if cfg.precreate {
+		if pre = startPrecreate(ps.StagingDir, cfg.auth.faults); pre != nil {
+			onEntry = pre.onEntry
+		}
+	}
+	// manifestSaved records that the manifest state now describes the
+	// pre-created files; until then a failure removes them.
+	manifestSaved := false
+	defer func() {
+		if pre != nil && !manifestSaved {
+			_ = pre.discard()
+		}
+	}()
 	manifestResp, err := client.GetManifest(context.Background(), tx.GetManifestRequest{
 		Directory:        cfg.sourceDir,
 		Verbose:          cfg.verbosity >= 2,
@@ -178,9 +196,17 @@ func runTransfer(serverURL string, cfg transferArgs, stdout io.Writer, stderr io
 		CacheMap:         cacheMapValue(cfg.cacheLoad),
 		RawSink:          rawSink,
 		ManifestProgress: progressCh,
+		OnEntry:          onEntry,
 	})
+	if pre != nil {
+		pre.close()
+	}
 	close(progressCh)
 	<-progressDone
+	if pre != nil {
+		created, existed, failed, skipped := pre.counts()
+		fmt.Fprintf(stderr, "txfer-precreate: created=%d existed=%d failed=%d skipped=%d\n", created, existed, failed, skipped)
+	}
 	closeErr := tmpFile.Close()
 	if err != nil {
 		_ = os.Remove(tmpManifestPath)
@@ -213,6 +239,7 @@ func runTransfer(serverURL string, cfg transferArgs, stdout io.Writer, stderr io
 			return 1
 		}
 	}
+	manifestSaved = true
 	fmt.Fprintf(
 		stderr,
 		"txfer-loaded  : tid[%s] %d files (%s) from [%s] elapsed=%s\n",

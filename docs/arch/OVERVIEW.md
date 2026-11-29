@@ -218,6 +218,43 @@ small files share one write syscall.
 The net effect is that disk reads, compression, network writes, and disk writes
 on the receiver all overlap — keeping SSD, CPU, and NIC busy simultaneously.
 
+### Manifest streaming and pre-creation
+
+The manifest streams end to end. The server writes each entry as
+`filepath.WalkDir` reaches it, and the TXFER and SYNC framed bodies ramp
+their frames from 64 KiB, doubling to the 4 MiB chunk, so the first entries
+leave within a few KiB instead of after a full chunk or the 2-second flush
+interval. With `cache-map=send`, the page-cache pass over the whole tree still
+runs before the walk.
+
+The client parses the body as it arrives (`manifestParser`): it validates
+each line, appends the entry, and hands it to `GetManifestRequest.OnEntry`
+while the rest still streams. It never holds the decoded body; it holds one
+64 KiB line buffer and the frame being decoded, and `RawSink` writes the
+compressed frames to `manifest.server.zst.tmp`, which is renamed into place
+only after the body and status line validate. `LoadManifest` decodes and
+parses from the file the same way.
+
+A directory admits one create at a time, so the hundreds of data connections
+of a small-file copy into one directory spin on its lock. A fresh `tx recv
+copy` therefore pre-creates empty regular files and directories while the
+manifest streams: `OnEntry` queues each entry without blocking (8,192 slots;
+a full queue drops the entry), and 8 goroutines, the measured knee, create
+them with `O_CREAT|O_EXCL` behind the `OpenErr(SitePrecreate)` gate. The pool
+stops and is waited on when the fetch ends; queued entries are skipped. It
+runs only in a staging directory that the run itself created, never on a
+resume, an in-place delta, `--skip-write`, or `--skip-fetch`, and a failed
+fetch removes that directory. A fetch that is killed cannot clean up, so a
+fresh copy, one with no saved server manifest, first removes any staging
+directory it finds: without that manifest the directory holds no resumable
+state. The data path opens outputs as before: on tmpfs under Linux 7.0, 131,072
+reopens of existing files by 200 goroutines cost the same with and without
+`O_CREAT`, so an `O_CREAT` open of an existing name does not contend for the
+directory. A file the pool
+skipped is created there. Resume takes its offsets from progress state, which
+a pre-create never writes, so an empty pre-created file is never taken for
+transferred bytes.
+
 ## Adaptive Compression
 
 With `--compress adapt`, the sender chooses compression per frame to maximize

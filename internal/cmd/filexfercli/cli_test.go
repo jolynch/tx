@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -27,6 +28,7 @@ import (
 	"github.com/jolynch/tx"
 	"github.com/jolynch/tx/internal/aead"
 	"github.com/jolynch/tx/internal/events"
+	"github.com/jolynch/tx/internal/faults"
 	intfilexfer "github.com/jolynch/tx/internal/filexfer"
 	"github.com/jolynch/tx/internal/filexfer/encoding"
 	intftcp "github.com/jolynch/tx/internal/filexfer/ftcp"
@@ -4516,5 +4518,318 @@ func TestClientAuthFlagPrecedence(t *testing.T) {
 				t.Fatalf("resolve = %+v", got)
 			}
 		})
+	}
+}
+
+// precreateTree writes a source tree with nested directories, empty files,
+// and files of several sizes, and returns each file's contents by path.
+func precreateTree(t *testing.T, src string) map[string][]byte {
+	t.Helper()
+	mtime := time.Unix(1_700_000_000, 0)
+	files := map[string][]byte{}
+	for i := range 150 {
+		var data []byte
+		switch i % 5 {
+		case 1:
+			data = []byte(fmt.Sprintf("file %d", i))
+		case 2:
+			data = patternBytes(70<<10 + i)
+		}
+		name := fmt.Sprintf("flat/f%03d", i)
+		if i%7 == 0 {
+			name = fmt.Sprintf("a/b/c%d/f%03d", i%3, i)
+		}
+		files[name] = data
+	}
+	for name, data := range files {
+		full := filepath.Join(src, filepath.FromSlash(name))
+		writeLocalTestFile(t, full, data)
+		if err := os.Chmod(full, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(full, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return files
+}
+
+func checkPrecreateTree(t *testing.T, dst string, files map[string][]byte) {
+	t.Helper()
+	for name, want := range files {
+		full := filepath.Join(dst, filepath.FromSlash(name))
+		got, err := os.ReadFile(full)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: %d bytes (err %v), want %d", name, len(got), err, len(want))
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o640 || !info.ModTime().Equal(time.Unix(1_700_000_000, 0)) {
+			t.Fatalf("%s: mode %v mtime %v, want the source's", name, info.Mode().Perm(), info.ModTime())
+		}
+	}
+}
+
+var precreateLine = regexp.MustCompile(`txfer-precreate: created=(\d+) existed=(\d+) failed=(\d+) skipped=(\d+)`)
+
+// precreateCounts returns the counts of the txfer-precreate line, or nil
+// when the run did not pre-create.
+func precreateCounts(t *testing.T, stderr string) []int {
+	t.Helper()
+	m := precreateLine.FindStringSubmatch(stderr)
+	if m == nil {
+		return nil
+	}
+	var counts []int
+	for _, v := range m[1:] {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts = append(counts, n)
+	}
+	return counts
+}
+
+// noPrecreators fails if a pre-create goroutine is still running.
+func noPrecreators(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	if stacks := string(buf[:runtime.Stack(buf, true)]); strings.Contains(stacks, "(*precreator).work") {
+		t.Fatalf("a pre-create goroutine outlived the manifest fetch:\n%s", stacks)
+	}
+}
+
+// TestRunCLICopyPrecreatesDestination copies a fresh tree from a real server
+// and checks the pre-created files end up with their source contents and
+// metadata, through both a plain run and one whose every pre-create open
+// fails, which the data path must make up for.
+func TestRunCLICopyPrecreatesDestination(t *testing.T) {
+	for _, env := range []string{faults.EnvSeed, faults.EnvProfile, faults.EnvNet, faults.EnvMsg, faults.EnvDisk, faults.EnvSys} {
+		t.Setenv(env, "")
+	}
+	src := t.TempDir()
+	files := precreateTree(t, src)
+	addr, _, _ := startRealCLIServer(t, src, 0)
+	for _, tc := range []struct {
+		name string
+		disk string
+	}{
+		{"clean", ""},
+		{"every pre-create fails", "open.eio=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.disk != "" {
+				t.Setenv(faults.EnvSeed, "1")
+				t.Setenv(faults.EnvDisk, tc.disk)
+			}
+			dst := filepath.Join(t.TempDir(), "dst")
+			var stdout, stderr bytes.Buffer
+			code := RunCLI([]string{"copy", "--progress=false", "--skip-fsync", "--verify", "none", "tx://" + addr + "/", dst}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("copy exit %d: %s", code, stderr.String())
+			}
+			noPrecreators(t)
+			checkPrecreateTree(t, dst, files)
+			counts := precreateCounts(t, stderr.String())
+			if counts == nil {
+				t.Fatalf("a fresh copy did not pre-create: %s", stderr.String())
+			}
+			// Counts are created, existed, failed, skipped. Entries still
+			// queued when the manifest ends are skipped, so only a lower
+			// bound on the work done holds.
+			if tc.disk == "" && (counts[0] == 0 || counts[2] != 0) {
+				t.Fatalf("pre-create counts %v, want some created and none failed", counts)
+			}
+			if tc.disk != "" && counts[2] == 0 {
+				t.Fatalf("pre-create counts %v, want the injected open failures", counts)
+			}
+		})
+	}
+}
+
+// TestRunCLICopyPrecreateSkipsResume checks that a resume, which refreshes
+// its manifest with SYNC, never pre-creates, and that its partial staging file
+// still holds its bytes when the data phase asks for the rest.
+func TestRunCLICopyPrecreateSkipsResume(t *testing.T) {
+	tmp := t.TempDir()
+	payload := []byte("helloworld")
+	const partial = 5
+	entry := buildTestManifestEntry(1, int64(len(payload)), 100, 0o644, "a.txt")
+	targetDir := setupTxState(t, tmp, buildTestManifestRaw("txcopy-resume", []string{entry}), "1 5 0\n")
+	staged := filepath.Join(tmp, ".tx", "dst", "remote", "a.txt")
+	writeLocalTestFile(t, staged, payload[:partial])
+	meta := &tx.FileTrailerMetadata{Size: int64(len(payload)), MtimeNS: 100, Mode: "0644"}
+	var stagedAtSend []byte
+	srv := newFTCPTestServer(t, func(req intftcp.Request, out io.Writer) error {
+		switch req.Verb {
+		case intftcp.VerbPROBE:
+			return writeCLIProbeResponse(req, out)
+		case intftcp.VerbSYNC:
+			return writeSyncResponse(out, "txcopy-resume2", []string{entry}, nil)
+		case intftcp.VerbSEND:
+			stagedAtSend, _ = os.ReadFile(staged)
+			_, err := io.WriteString(out, buildCLIFrameWithMetadata(1, payload[partial:], partial, meta))
+			return err
+		case intftcp.VerbACK:
+			_, err := io.WriteString(out, "OK\r\n")
+			return err
+		default:
+			return fmt.Errorf("unexpected verb: %v", req.Verb)
+		}
+	})
+	defer srv.Close()
+	var stdout, stderr bytes.Buffer
+	if code := RunCLI([]string{"copy", "--progress=false", "tx://" + srv.URL + "/remote", targetDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("copy resume exit %d: %s", code, stderr.String())
+	}
+	if counts := precreateCounts(t, stderr.String()); counts != nil {
+		t.Fatalf("a resume pre-created files: %v", counts)
+	}
+	if !bytes.Equal(stagedAtSend, payload[:partial]) {
+		t.Fatalf("staging file held %q at SEND, want the partial %q", stagedAtSend, payload[:partial])
+	}
+	if got, err := os.ReadFile(filepath.Join(targetDir, "a.txt")); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("resumed file = %q (err %v), want %q", got, err, payload)
+	}
+}
+
+// TestRunCLICopyPrecreateFailedManifestCleansUp checks that a manifest that
+// fails after some entries arrived, whether it turns invalid or the server
+// ends it with an error, stops every pre-create goroutine and leaves no
+// pre-created file for the next run to find.
+func TestRunCLICopyPrecreateFailedManifestCleansUp(t *testing.T) {
+	var entries []string
+	for i := range 200 {
+		entries = append(entries, buildTestManifestEntry(uint64(i+1), 5, 100, 0o644, fmt.Sprintf("f%03d", i)))
+	}
+	for _, tc := range []struct {
+		name string
+		body func(io.Writer) error
+	}{
+		{"invalid manifest", func(out io.Writer) error {
+			// A repeated ID after valid entries fails validation.
+			bad := append(append([]string(nil), entries...), buildTestManifestEntry(3, 5, 100, 0o644, "dup"))
+			if err := writeManifestResponse(out, buildTestManifestRaw("tx-bad", bad)); err != nil {
+				return err
+			}
+			_, err := io.WriteString(out, "OK\r\n")
+			return err
+		}},
+		{"server error mid-manifest", func(out io.Writer) error {
+			cw := encoding.NewFramedBodyWriter(out, encoding.EncodingZstd, 512, 0)
+			if _, err := io.WriteString(cw, buildTestManifestRaw("tx-cut", entries)); err != nil {
+				return err
+			}
+			// Frames went out; end the body with an error instead of its
+			// terminal frame.
+			_, err := io.WriteString(out, "ERR INTERNAL walk failed\r\n")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			targetDir := filepath.Join(tmp, "dst")
+			srv := newFTCPTestServer(t, func(req intftcp.Request, out io.Writer) error {
+				switch req.Verb {
+				case intftcp.VerbPROBE:
+					return writeCLIProbeResponse(req, out)
+				case intftcp.VerbTXFER:
+					return tc.body(out)
+				default:
+					return fmt.Errorf("unexpected verb: %v", req.Verb)
+				}
+			})
+			defer srv.Close()
+			var stdout, stderr bytes.Buffer
+			if code := RunCLI([]string{"copy", "--progress=false", "tx://" + srv.URL + "/remote", targetDir}, &stdout, &stderr); code == 0 {
+				t.Fatalf("copy of a failed manifest exit 0: %s", stderr.String())
+			}
+			noPrecreators(t)
+			if precreateCounts(t, stderr.String()) == nil {
+				t.Fatalf("copy did not pre-create: %s", stderr.String())
+			}
+			staging := filepath.Join(tmp, ".tx", "dst", "remote")
+			if _, err := os.Stat(staging); !os.IsNotExist(err) {
+				t.Fatalf("staging directory survives a failed manifest: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(tmp, ".tx", "dst", "manifest.server.zst")); !os.IsNotExist(err) {
+				t.Fatalf("a failed manifest was saved: %v", err)
+			}
+		})
+	}
+}
+
+// TestPrecreatorNeverClobbers checks the pre-creator's own guards: it will not
+// start in a root that already exists, and in its own root it leaves existing
+// files untouched, refuses paths that leave the root, and creates parents a
+// file's directory entry has not made yet.
+func TestPrecreatorNeverClobbers(t *testing.T) {
+	existing := t.TempDir()
+	if p := startPrecreate(existing, nil); p != nil {
+		p.close()
+		t.Fatal("pre-create started in a root that already existed")
+	}
+	root := filepath.Join(t.TempDir(), "stage")
+	p := startPrecreate(root, nil)
+	if p == nil {
+		t.Fatal("pre-create did not start in a fresh root")
+	}
+	writeLocalTestFile(t, filepath.Join(root, "kept"), []byte("data"))
+	for i, path := range []string{"kept", "../escape", "deep/er/new", "new"} {
+		p.create(precreateJob{id: uint64(i + 1), path: path})
+	}
+	p.close()
+	if got, err := os.ReadFile(filepath.Join(root, "kept")); err != nil || string(got) != "data" {
+		t.Fatalf("existing file = %q (err %v), want it untouched", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape")); !os.IsNotExist(err) {
+		t.Fatalf("pre-create wrote outside its root: %v", err)
+	}
+	for _, path := range []string{"deep/er/new", "new"} {
+		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(path))); err != nil || info.Size() != 0 {
+			t.Fatalf("%s not pre-created empty: %v", path, err)
+		}
+	}
+	if created, existed, failed, _ := p.counts(); created != 2 || existed != 1 || failed != 1 {
+		t.Fatalf("counts created=%d existed=%d failed=%d, want 2, 1, 1", created, existed, failed)
+	}
+}
+
+// TestRunCLICopyFreshRemovesStaleStaging leaves a staging directory with no
+// saved server manifest, as a copy killed during its manifest fetch does,
+// holding a stray empty file and a directory where a source file belongs.
+// A fresh copy must not carry either into the destination.
+func TestRunCLICopyFreshRemovesStaleStaging(t *testing.T) {
+	src := t.TempDir()
+	files := precreateTree(t, src)
+	addr, _, _ := startRealCLIServer(t, src, 0)
+	tmp := t.TempDir()
+	dst := filepath.Join(tmp, "dst")
+	staging := filepath.Join(tmp, ".tx", "dst", "remote")
+	writeLocalTestFile(t, filepath.Join(staging, "stray"), nil)
+	if err := os.MkdirAll(filepath.Join(staging, "flat", "f001"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := RunCLI([]string{"copy", "--progress=false", "--skip-fsync", "--verify", "none", "tx://" + addr + "/", dst}, &stdout, &stderr); code != 0 {
+		t.Fatalf("copy exit %d: %s", code, stderr.String())
+	}
+	checkPrecreateTree(t, dst, files)
+	var got []string
+	if err := filepath.WalkDir(dst, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dst, path)
+		got = append(got, filepath.ToSlash(rel))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(files) {
+		t.Fatalf("destination holds %d files, want the source's %d: %v", len(got), len(files), got)
 	}
 }

@@ -312,7 +312,10 @@ Behavior:
 
 - if `LOCAL_DST` does not exist and no prior `.tx/<dst>/` state is present,
   `copy` performs a full transfer into a staging directory and then renames it
-  into place
+  into place. While the manifest streams, it creates empty files in staging
+  ahead of their data and reports a `txfer-precreate:` line. It first removes
+  a staging directory that has no saved server manifest, so do not run two
+  fresh copies into the same destination at once.
 - if `LOCAL_DST` does not exist but `.tx/<dst>/` is present from a previous
   interrupted run, `copy` resumes: it refreshes the manifest from the server via
   `SYNC` (sending the prior `manifest.server.zst` as the old manifest), carries any

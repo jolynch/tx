@@ -386,6 +386,18 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 	// run, and the user has not re-created LOCAL_DST. Refresh via SYNC and
 	// carry progress forward instead of re-fetching the whole manifest.
 	useResume := hasPriorState && !localExists && !cfg.skipFetch
+	freshCopy := !hasPriorState && !localExists && !cfg.skipFetch
+	if freshCopy {
+		// Staging without a saved server manifest holds no resumable state,
+		// only leftovers of a killed run that would be renamed into place.
+		if err := os.RemoveAll(ps.StagingDir); err != nil {
+			fmt.Fprintf(stderr, "remove stale staging directory failed: %v\n", err)
+			return 1
+		}
+	}
+	// Pre-create only for a fresh copy: resumes and deltas have existing
+	// files, and --skip-write and --skip-fetch write none.
+	transferCfg.precreate = freshCopy && !cfg.skipWrite
 	if useResume {
 		if code := runResumeRefresh(serverURL, transferCfg, stderr); code != 0 {
 			return code
