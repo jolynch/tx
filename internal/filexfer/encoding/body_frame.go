@@ -68,6 +68,7 @@ type FramedBodyWriter struct {
 	dst           io.Writer
 	comp          string
 	chunkSize     int64
+	frameSize     int64 // the next frame's size; grows to chunkSize
 	flushInterval time.Duration
 	offset        int64
 	buf           bytes.Buffer
@@ -87,10 +88,25 @@ func NewFramedBodyWriter(dst io.Writer, comp string, chunkSize int64, flushInter
 		dst:           dst,
 		comp:          comp,
 		chunkSize:     chunkSize,
+		frameSize:     chunkSize,
 		flushInterval: flushInterval,
 		fileHasher:    xxh3.New128(),
 		lastFlush:     time.Now(),
 	}
+}
+
+// DefaultBodyRampBytes is the first frame size of a body that ramps up.
+const DefaultBodyRampBytes int64 = 64 << 10
+
+// RampFrom makes the first frame carry initial logical bytes and each later
+// frame twice the one before, up to the chunk size, so a slowly produced body
+// such as a manifest reaches the reader early. Call it before the first
+// Write.
+func (w *FramedBodyWriter) RampFrom(initial int64) *FramedBodyWriter {
+	if initial > 0 && initial < w.chunkSize {
+		w.frameSize = initial
+	}
+	return w
 }
 
 func (w *FramedBodyWriter) Write(p []byte) (int, error) {
@@ -98,10 +114,11 @@ func (w *FramedBodyWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("write on closed FramedBodyWriter")
 	}
 	n, _ := w.buf.Write(p)
-	for int64(w.buf.Len()) >= w.chunkSize {
-		if err := w.flushChunk(int(w.chunkSize), false); err != nil {
+	for int64(w.buf.Len()) >= w.frameSize {
+		if err := w.flushChunk(int(w.frameSize), false); err != nil {
 			return 0, err
 		}
+		w.frameSize = min(2*w.frameSize, w.chunkSize)
 	}
 	if w.flushInterval > 0 && w.buf.Len() > 0 && time.Since(w.lastFlush) >= w.flushInterval {
 		if err := w.flushChunk(w.buf.Len(), false); err != nil {

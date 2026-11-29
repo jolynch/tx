@@ -665,8 +665,12 @@ func (c *Client) getManifestTCP(ctx context.Context, request GetManifestRequest)
 			}
 		},
 	})
-	raw, err := io.ReadAll(mr)
-	if err != nil {
+	// Parse while the body streams: entries reach OnEntry as their frames
+	// arrive, and the decoded body is never held whole. An invalid line stops
+	// parsing but not reading, so the status line still decides which error
+	// wins, as it would for a buffered body.
+	parser := newManifestParser(request.OnEntry)
+	if err := parser.consume(mr); err != nil {
 		return GetManifestResponse{}, fmt.Errorf("read TXFER manifest: %w", err)
 	}
 	statusLine, err := readTCPLine(br, maxTCPLineBytes)
@@ -683,7 +687,7 @@ func (c *Client) getManifestTCP(ctx context.Context, request GetManifestRequest)
 		return GetManifestResponse{}, fmt.Errorf("TXFER: %w", err)
 	}
 	closer.markReusable()
-	manifest, err := parseManifest(raw)
+	manifest, err := parser.finish()
 	if err != nil {
 		return GetManifestResponse{}, err
 	}
@@ -777,8 +781,10 @@ func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestReques
 		OnServerError:   c.metrics().IncRequestError,
 	})
 
-	manifestBuf := c.acquireScratchBuffer(maxTCPLineBytes)
-	defer c.releaseScratchBuffer(manifestBuf)
+	// Manifest lines go to the parser as they arrive; RM lines are resolved
+	// against the old manifest. Neither the body nor its manifest lines are
+	// held whole.
+	parser := newManifestParser(nil)
 	var rmPaths []string
 
 	deframed := bufio.NewReader(mr)
@@ -797,8 +803,8 @@ func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestReques
 				}
 				rmPaths = append(rmPaths, path)
 			} else if trimmed != "" {
-				manifestBuf.WriteString(trimmed)
-				manifestBuf.WriteByte('\n')
+				parser.addWire(len(trimmed) + 1)
+				parser.line(trimmed)
 			}
 		}
 		if readErr == io.EOF {
@@ -824,7 +830,7 @@ func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestReques
 	}
 	closer.markReusable()
 
-	manifest, parseErr := parseManifest(manifestBuf.Bytes())
+	manifest, parseErr := parser.finish()
 	if parseErr != nil {
 		return SyncManifestResponse{}, parseErr
 	}

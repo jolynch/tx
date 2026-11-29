@@ -114,7 +114,7 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 
 	// FM/1 and RM lines flow through FX/1 + FXT/1 frames with per-frame
 	// compression, matching TXFER's response framing.
-	cw := encoding.NewFramedBodyWriter(out, parsed.Comp, encoding.DefaultBodyChunkSize, encoding.DefaultBodyFlushInterval)
+	cw := encoding.NewFramedBodyWriter(out, parsed.Comp, encoding.DefaultBodyChunkSize, encoding.DefaultBodyFlushInterval).RampFrom(encoding.DefaultBodyRampBytes)
 	e := newManifestEmitter(cw, deps, transferID, root, 1000)
 	defer e.close()
 
