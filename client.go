@@ -389,7 +389,7 @@ type Manifest struct {
 	rootEntry   ManifestEntry
 
 	// wireBytes is the size of the manifest in its on-disk/wire FM/1 encoding.
-	// Set by parseManifest from len(raw); zero for manifests built in-memory
+	// The parser counts the bytes it reads; zero for manifests built in-memory
 	// (e.g. scanLocalDir) that have never been serialized.
 	wireBytes int64
 
@@ -588,6 +588,10 @@ type GetManifestRequest struct {
 	// (the client never closes it). Mirrors the SEND-side ProgressUpdates
 	// pattern.
 	ManifestProgress chan<- ManifestProgressUpdate
+	// OnEntry, if non-nil, receives each non-root entry as it validates,
+	// on the reading goroutine, so it must return quickly. The manifest may
+	// still fail later; only GetManifest's result is authoritative.
+	OnEntry func(ManifestEntry)
 }
 
 // ManifestProgressUpdate carries per-FX/1-chunk progress for a streaming
@@ -959,17 +963,29 @@ func LoadManifest(path string) (*Manifest, error) {
 	if path == "" {
 		return nil, errors.New("missing path")
 	}
-	raw, err := os.ReadFile(path) //nolint:forbidigo // Manifest state, outside file-content fault gates.
+	f, err := os.Open(path) //nolint:forbidigo // Manifest state, outside file-content fault gates.
 	if err != nil {
 		return nil, fmt.Errorf("read manifest: %w", err)
 	}
+	defer f.Close()
+	// Decode and parse as the file is read, so neither the compressed nor
+	// the decoded manifest is ever held whole.
+	var src io.Reader = f
+	readErr := "read manifest"
 	if strings.HasSuffix(path, ".zst") {
-		raw, err = intencoding.DecompressZstd(raw)
+		dec, err := intencoding.WrapDecompressedReader(f, intencoding.EncodingZstd)
 		if err != nil {
 			return nil, fmt.Errorf("decompress manifest: %w", err)
 		}
+		defer dec.Close()
+		src = dec
+		readErr = "decompress manifest"
 	}
-	return parseManifest(raw)
+	p := newManifestParser(nil)
+	if err := p.consume(src); err != nil {
+		return nil, fmt.Errorf("%s: %w", readErr, err)
+	}
+	return p.finish()
 }
 
 // ManifestFingerprint returns a stable hex-encoded xxh3-128 hash of the
@@ -3156,125 +3172,6 @@ func (c *Client) acquireLineReader(r io.Reader) *bufio.Reader {
 func (c *Client) releaseLineReader(br *bufio.Reader) {
 	br.Reset(nil) // release reference to the underlying reader
 	c.lineReaderPool.Put(br)
-}
-
-func parseManifest(raw []byte) (*Manifest, error) {
-	reader := bufio.NewReader(bytes.NewReader(raw))
-	manifest := &Manifest{wireBytes: int64(len(raw))}
-	// Pre-allocate based on newline count — an upper bound on entry count that
-	// avoids repeated growslice doublings (and the GC pauses they trigger) for
-	// large manifests.
-	capacityHint := bytes.Count(raw, []byte{'\n'})
-	manifest.Entries = make([]ManifestEntry, 0, capacityHint)
-	seenHeader := false
-	seenIDs := make(map[uint64]struct{}, capacityHint)
-	var prevPath string
-	var prevMtime string
-	var lastID uint64
-	haveLastID := false
-	rootSeen := false
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("read manifest line: %w", err)
-		}
-		line = strings.TrimRight(line, "\r\n")
-		// Only the line terminator is stripped from what the parsers see:
-		// path tokens are length-prefixed, so trimming spaces would eat bytes
-		// the prefix already counted and break names with trailing whitespace.
-		// The space-trimmed copy is used solely to classify the line.
-		// Leading whitespace is still tolerated; only the trailing side was
-		// destructive.
-		trimmed := strings.TrimSpace(line)
-		parseLine := strings.TrimLeft(line, " \t")
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			if strings.HasPrefix(trimmed, "FM/1 ") {
-				hdr, parseErr := intencoding.ParseManifestHeader(parseLine)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-				if !seenHeader {
-					manifest.TransferID = hdr.TransferID
-					manifest.Root = hdr.Root
-					manifest.Mode = hdr.Mode
-					manifest.LinkMbps = hdr.LinkMbps
-					manifest.Concurrency = hdr.Concurrency
-					manifest.DeadlineMS = hdr.DeadlineMS
-					seenHeader = true
-				} else if manifest.TransferID != hdr.TransferID || (hdr.Root != "" && manifest.Root != hdr.Root) || manifest.Mode != hdr.Mode || manifest.LinkMbps != hdr.LinkMbps || manifest.Concurrency != hdr.Concurrency {
-					return nil, errors.New("manifest chunk header mismatch")
-				}
-				prevPath = ""
-				prevMtime = ""
-			} else {
-				if !seenHeader {
-					return nil, errors.New("manifest entry before header")
-				}
-				raw, nextPath, nextMtime, parseErr := intencoding.ParseManifestEntry(parseLine, prevPath, prevMtime)
-				if parseErr != nil {
-					return nil, parseErr
-				}
-				entry := ManifestEntry{
-					Type:       raw.Type,
-					ID:         raw.ID,
-					Size:       raw.Size,
-					Mtime:      raw.Mtime,
-					Mode:       raw.Mode,
-					Path:       raw.Path,
-					LinkTarget: raw.LinkTarget,
-					LinkPath:   raw.LinkPath,
-					PageCache:  raw.PageCache,
-				}
-				if entry.ID == intencoding.RootFileID && entry.Type == intencoding.EntryTypeDir && filepath.IsAbs(entry.Path) {
-					if _, exists := seenIDs[entry.ID]; exists {
-						return nil, fmt.Errorf("duplicate manifest id: %d", entry.ID)
-					}
-					if strings.TrimSpace(manifest.Root) != "" && manifest.Root != filepath.Clean(entry.Path) {
-						return nil, errors.New("manifest root entry/header mismatch")
-					}
-					manifest.Root = filepath.Clean(entry.Path)
-					manifest.rootEntry = entry
-					rootSeen = true
-					seenIDs[entry.ID] = struct{}{}
-					lastID = entry.ID
-					haveLastID = true
-					prevPath = nextPath
-					prevMtime = nextMtime
-					continue
-				}
-				if !rootSeen && strings.TrimSpace(manifest.Root) == "" {
-					return nil, errors.New("manifest missing root entry")
-				}
-				if _, exists := seenIDs[entry.ID]; exists {
-					return nil, fmt.Errorf("duplicate manifest id: %d", entry.ID)
-				}
-				if haveLastID && entry.ID <= lastID {
-					return nil, fmt.Errorf("manifest ids must be increasing: prev=%d curr=%d", lastID, entry.ID)
-				}
-				seenIDs[entry.ID] = struct{}{}
-				lastID = entry.ID
-				haveLastID = true
-				manifest.Entries = append(manifest.Entries, entry)
-				prevPath = nextPath
-				prevMtime = nextMtime
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-
-	if !seenHeader {
-		return nil, errors.New("manifest missing header")
-	}
-	if strings.TrimSpace(manifest.Root) == "" {
-		return nil, errors.New("manifest missing root entry")
-	}
-
-	sort.Slice(manifest.Entries, func(i, j int) bool { return manifest.Entries[i].ID < manifest.Entries[j].ID })
-	manifest.Size() // warm cache
-	return manifest, nil
 }
 
 func marshalManifest(manifest *Manifest) ([]byte, error) {

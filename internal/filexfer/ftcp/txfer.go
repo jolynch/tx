@@ -155,7 +155,7 @@ func handleTXFERWithCallback(ctx context.Context, req Request, out io.Writer, de
 		}
 	}()
 
-	cw := encoding.NewFramedBodyWriter(out, parsed.Comp, encoding.DefaultBodyChunkSize, encoding.DefaultBodyFlushInterval)
+	cw := encoding.NewFramedBodyWriter(out, parsed.Comp, encoding.DefaultBodyChunkSize, encoding.DefaultBodyFlushInterval).RampFrom(encoding.DefaultBodyRampBytes)
 	e := newManifestEmitter(cw, deps, transferID, root, updates)
 	defer e.close()
 	if err := e.start(parsed.manifestHints); err != nil {
