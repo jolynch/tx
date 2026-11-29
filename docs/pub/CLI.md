@@ -343,6 +343,10 @@ response reveals, and retries up to 3 rounds. It fails with
 `--cache-load`, the closing `SYNC` also carries `cache-map=recv` so the server
 can converge its page cache back to the pre-transfer snapshot.
 
+A sync that finds every file current still checks the destination root and
+reapplies its mode and mtime if they differ from the source's, so a run whose
+directory metadata step failed is repaired by the next one.
+
 Common examples:
 
 ```bash

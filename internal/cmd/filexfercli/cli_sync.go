@@ -307,6 +307,17 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		)
 
 		if len(newFiles) == 0 && len(staleFiles) == 0 && len(rmPaths) == 0 {
+			// The root is not among the manifest's entries, so the delta
+			// never compares it, and its metadata is applied only after a
+			// round that has work. A run that failed that step would leave
+			// the root wrong for every later run.
+			if !cfg.skipWrite && rootMetadataStale(outRoot, newManifest) {
+				if errs := applyRemoteDirectoryMetadata(context.Background(), client, newManifest, nil, outRoot); len(errs) > 0 {
+					printTransferErrors(stderr, cfg.stats, "sync", errs, cfg.verbosity)
+					return 1
+				}
+				fmt.Fprintf(stderr, "%s: reapplied the root directory's mode and mtime\n", logPrefix)
+			}
 			fmt.Fprintf(stderr, "%s: remote and local converged, nothing to do\n", logPrefix)
 			return 0
 		}
@@ -572,4 +583,22 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 	}
 	fmt.Fprintf(stderr, "%s: remote has not converged after %d sync rounds\n", logPrefix, maxSyncRounds)
 	return 1
+}
+
+// rootMetadataStale reports whether the directory at root differs in mode or
+// mtime from the transfer root in remote. A root it cannot stat is not
+// stale here: the sync's other steps report that.
+func rootMetadataStale(root string, remote *tx.Manifest) bool {
+	want, ok := remote.RootEntry()
+	if !ok {
+		return false
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if encoding.NormalizeManifestMode(info.Mode()) != want.Mode {
+		return true
+	}
+	return want.Mtime != 0 && info.ModTime().UnixNano() != want.Mtime
 }

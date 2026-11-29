@@ -436,6 +436,15 @@ func (m *Manifest) Size() (mem, disk int64) {
 	return total, m.wireBytes
 }
 
+// RootEntry returns the transfer root's entry, its mtime and mode from the
+// server's walk, or false when the manifest carries none.
+func (m *Manifest) RootEntry() (ManifestEntry, bool) {
+	if m == nil || m.rootEntry.Path == "" {
+		return ManifestEntry{}, false
+	}
+	return m.rootEntry, true
+}
+
 type ManifestEntry struct {
 	Type       byte // 'F', 'H', 'D', 'S'; 0 treated as 'F'
 	ID         uint64
