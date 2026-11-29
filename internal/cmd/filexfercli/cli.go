@@ -1047,9 +1047,9 @@ func openDownloadOutput(entry tx.ManifestEntry, offset int64, destPath string, s
 			return nil, nil, fmt.Errorf("open output file for sparse write: %w", err)
 		}
 	} else {
-		fd, err = os.Create(destPath) //nolint:forbidigo // Output writes use WrapWriter below; OpenErr gates source opens only.
+		fd, err = createOutputFile(destPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("create output file: %w", err)
+			return nil, nil, err
 		}
 	}
 	if offset > 0 {
@@ -1060,6 +1060,29 @@ func openDownloadOutput(entry tx.ManifestEntry, offset int64, destPath string, s
 	}
 	syncOutput := syncWorker.SyncOutput(fd, offset, entry.ID, destPath)
 	return inj.WrapWriter(faults.SiteOutputWrite, entry.ID, offset, fd), syncOutput, nil
+}
+
+// createOutputFile opens destPath empty, for a write from offset 0. It
+// truncates only a non-empty file and never uses O_TRUNC: on ext4,
+// truncating even an empty file makes its next close write it back
+// synchronously, on the data path.
+func createOutputFile(destPath string) (*os.File, error) {
+	fd, err := os.OpenFile(destPath, os.O_RDWR|os.O_CREATE, 0o666) //nolint:forbidigo // Output writes use WrapWriter in openDownloadOutput; OpenErr gates source opens only.
+	if err != nil {
+		return nil, fmt.Errorf("create output file: %w", err)
+	}
+	// Seek to the end for the size, which fd.Stat would allocate to read.
+	size, err := fd.Seek(0, io.SeekEnd)
+	if err == nil && size > 0 {
+		if err = fd.Truncate(0); err == nil {
+			_, err = fd.Seek(0, io.SeekStart)
+		}
+	}
+	if err != nil {
+		_ = fd.Close()
+		return nil, fmt.Errorf("empty output file: %w", err)
+	}
+	return fd, nil
 }
 
 func applyDownloadedTrailerMetadata(destPath string, meta *tx.FileTrailerMetadata) error {
