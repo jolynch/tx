@@ -334,7 +334,8 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			return 1
 		}
 		serverManifest = mergedManifest
-		syncWorker, stopSync := fsync.StartSyncWorker(cfg.fsyncInterval, cfg.noSync, cfg.progressInterval, stderr, fsync.WithFaults(cfg.auth.faults))
+		syncWorker, stopSync := fsync.StartSyncWorker(cfg.fsyncInterval, cfg.noSync, cfg.progressInterval, stderr,
+			fsync.WithFaults(cfg.auth.faults), fsync.WithMaxWorkers(tx.MaxSyncWorkers(probeResult, loadStrategy)))
 		roundWorker, roundStop, roundEntries = syncWorker, stopSync, mergedManifest.Entries
 
 		// Always delete removed files to converge.

@@ -31,6 +31,7 @@ import (
 	intencoding "github.com/jolynch/tx/internal/filexfer/encoding"
 	intftcp "github.com/jolynch/tx/internal/filexfer/ftcp"
 	"github.com/jolynch/tx/internal/filexfer/store"
+	"github.com/jolynch/tx/internal/fsync"
 	"github.com/jolynch/tx/internal/utils"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/unix"
@@ -1062,6 +1063,26 @@ func TestSuggestedConcurrencyFromProbeUsesServerGentlePercent(t *testing.T) {
 	}
 	if got := suggestedConcurrencyFromProbe(3, 8, LoadStrategyGentle, 34); got != 2 {
 		t.Fatalf("expected gentle concurrency 2, got %d", got)
+	}
+}
+
+// TestMaxSyncWorkers checks the fdatasync cap ignores io-depth: fast mode
+// allows the fsync maximum, and gentle mode the gentle budget with a floor.
+func TestMaxSyncWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		probe    ProbeResponse
+		strategy string
+		want     int
+	}{
+		{ProbeResponse{ServerCPU: 1, ServerIODepth: 1}, LoadStrategyFast, fsync.MaxWorkers},
+		{ProbeResponse{}, LoadStrategyFast, fsync.MaxWorkers},
+		{ProbeResponse{}, LoadStrategyGentle, fsync.MinWorkers},
+		{ProbeResponse{ServerCPU: 3, ServerIODepth: 8, GentleCPUPct: 34}, LoadStrategyGentle, fsync.MinWorkers},
+		{ProbeResponse{ServerCPU: 24, ServerIODepth: 1, GentleCPUPct: 50}, LoadStrategyGentle, 12},
+	} {
+		if got := MaxSyncWorkers(tc.probe, tc.strategy); got != tc.want {
+			t.Errorf("MaxSyncWorkers(%+v, %s) = %d, want %d", tc.probe, tc.strategy, got, tc.want)
+		}
 	}
 }
 

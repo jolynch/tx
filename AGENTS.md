@@ -260,6 +260,10 @@ go run ./cmd/tx-bench local -s 256MiB -n 1
   the manifest when marking or reporting.
 - `internal/{pagecache,fsync,sampler,utils,metrics}`:
   cache restore, fsync batching, sampling, network/string helpers, and metrics.
+  The fsync batcher feeds a pool of `fdatasync` workers that starts at 4 and
+  grows by one each time the queue head waits 1 ms for a worker, up to
+  `tx.MaxSyncWorkers` (256 fast, the gentle budget gentle); it never blocks
+  the data path, and stop waits for every worker.
 - `internal/events`: the nil-safe event `Sink`, its JSON-lines encoding, and
   the `events` progress-target writer. `internal/txstats` writes `--stats`.
 - `internal/bench`: Go microbenchmarks only (tests). `internal/bench/dataset`

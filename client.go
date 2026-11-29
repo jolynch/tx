@@ -28,6 +28,7 @@ import (
 	"github.com/jolynch/tx/internal/faults"
 	intencoding "github.com/jolynch/tx/internal/filexfer/encoding"
 	intlimit "github.com/jolynch/tx/internal/filexfer/limit"
+	"github.com/jolynch/tx/internal/fsync"
 	"github.com/jolynch/tx/internal/metrics"
 	"github.com/jolynch/tx/internal/utils"
 	"github.com/zeebo/xxh3"
@@ -2647,6 +2648,20 @@ const DefaultTargetIODepth = 4
 // for local daemonless copies, which have no network probe to advertise these.
 func LocalSuggestedConcurrency(cpu, ioDepth int) int {
 	return clampConcurrency(suggestedConcurrencyFromProbe(cpu, ioDepth, LoadStrategyFast, 0))
+}
+
+// MaxSyncWorkers caps a download's background fdatasync pool, which runs on
+// the receiver's disk and grows only under backlog. Fast mode allows
+// fsync.MaxWorkers. Gentle mode allows the probe's gentle connection budget,
+// at least fsync.MinWorkers, and fsync.MinWorkers without a probe.
+func MaxSyncWorkers(probe ProbeResponse, strategy string) int {
+	if normalizeLoadStrategy(strategy) != LoadStrategyGentle {
+		return fsync.MaxWorkers
+	}
+	if probe.ServerCPU <= 0 {
+		return fsync.MinWorkers
+	}
+	return max(fsync.MinWorkers, suggestedConcurrencyFromProbe(probe.ServerCPU, probe.ServerIODepth, strategy, probe.GentleCPUPct))
 }
 
 func (c *Client) ProbeLink(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {

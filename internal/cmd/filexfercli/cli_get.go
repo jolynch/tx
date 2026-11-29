@@ -270,7 +270,8 @@ func runGetCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 		}
 	}()
 
-	syncWorker, stopSync := fsync.StartSyncWorker(fsyncInterval, skipFsync, progressInterval, stderr, fsync.WithFaults(auth.faults))
+	syncWorker, stopSync := fsync.StartSyncWorker(fsyncInterval, skipFsync, progressInterval, stderr,
+		fsync.WithFaults(auth.faults))
 	defer func() {
 		stopCtx, cancelStop := context.WithTimeout(context.Background(), defaultFsyncTimeout)
 		if err := stopSync(stopCtx); err != nil {
