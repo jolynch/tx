@@ -32,6 +32,7 @@ import (
 	intftcp "github.com/jolynch/tx/internal/filexfer/ftcp"
 	"github.com/jolynch/tx/internal/filexfer/store"
 	"github.com/jolynch/tx/internal/fsync"
+	"github.com/jolynch/tx/internal/sysio"
 	"github.com/jolynch/tx/internal/utils"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/unix"
@@ -1343,6 +1344,86 @@ func TestParseFXTrailerParsesMetadata(t *testing.T) {
 	}
 	if trailer.Metadata.User != "alice" || trailer.Metadata.Group != "dev" {
 		t.Fatalf("unexpected user/group metadata: %+v", trailer.Metadata)
+	}
+}
+
+// TestSourceChangedFlag checks that meta:changed=1 parses, that a trailer
+// without it is unchanged, and that a split file counts as changed when any
+// window's trailer says so, not only the last one whose metadata it keeps.
+func TestSourceChangedFlag(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"FXT/1 7 status=ok ts=1001 next=0 meta:mtime_ns=5 meta:changed=1", true},
+		{"FXT/1 7 status=ok ts=1001 next=0 meta:mtime_ns=5", false},
+	} {
+		trailer, err := parseFXTrailer(tc.line)
+		if err != nil {
+			t.Fatalf("parseFXTrailer(%q): %v", tc.line, err)
+		}
+		if trailer.Metadata == nil || trailer.Metadata.Changed != tc.want {
+			t.Fatalf("parseFXTrailer(%q) metadata %+v, want Changed=%v", tc.line, trailer.Metadata, tc.want)
+		}
+	}
+	windows := []splitWindow{{start: 0, size: 4, end: 4}, {start: 4, size: 4, end: 8}, {start: 8, size: 4, end: 12}}
+	for changedIdx := -1; changedIdx < len(windows); changedIdx++ {
+		results := make(map[int64]splitWindowResult, len(windows))
+		for i, w := range windows {
+			md := &FileTrailerMetadata{Size: 12, MtimeNS: 5, Changed: i == changedIdx}
+			results[w.start] = splitWindowResult{window: w, response: DownloadFileResponse{Meta: FileFrameMeta{FileID: 1, Size: w.size, TrailerMetadata: md}}}
+		}
+		got, err := aggregateSplitWindowResults(downloadBatchPlan{entry: ManifestEntry{ID: 1, Size: 12}}, windows, results)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := changedIdx >= 0; got.Meta.TrailerMetadata == nil || got.Meta.TrailerMetadata.Changed != want {
+			t.Fatalf("window %d changed: aggregate metadata %+v, want Changed=%v", changedIdx, got.Meta.TrailerMetadata, want)
+		}
+	}
+
+	// Windows that each saw no change but opened different versions mix
+	// them. A window without a version (an older server) is not compared.
+	trailer, err := parseFXTrailer("FXT/1 7 status=ok ts=1001 next=0 meta:size=12 meta:mtime_ns=5 meta:ctime_ns=9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md := trailer.Metadata; md == nil || !md.HasCtime || md.CtimeNS != 9 || md.Size != 12 || md.MtimeNS != 5 || md.Changed {
+		t.Fatalf("parsed version metadata %+v, want size 12, mtime 5, ctime 9", md)
+	}
+	if _, err := parseFXTrailer("FXT/1 7 status=ok ts=1001 next=0 meta:ctime_ns=x"); err == nil {
+		t.Fatal("parseFXTrailer accepted an invalid meta:ctime_ns")
+	}
+	if _, err := parseFXTrailer("FXT/1 7 status=ok ts=1001 next=0 meta:ctime_ns=-1"); err == nil {
+		t.Fatal("parseFXTrailer accepted a negative meta:ctime_ns")
+	}
+	base := FileTrailerMetadata{Size: 12, MtimeNS: 5, CtimeNS: 9, HasCtime: true}
+	for _, tc := range []struct {
+		name   string
+		second func(*FileTrailerMetadata)
+		want   bool
+	}{
+		{"same version", func(*FileTrailerMetadata) {}, false},
+		{"size differs", func(m *FileTrailerMetadata) { m.Size = 13 }, true},
+		{"mtime differs", func(m *FileTrailerMetadata) { m.MtimeNS = 6 }, true},
+		{"ctime differs", func(m *FileTrailerMetadata) { m.CtimeNS = 10 }, true},
+		{"no version", func(m *FileTrailerMetadata) { *m = FileTrailerMetadata{Size: 12, MtimeNS: 7} }, false},
+	} {
+		results := make(map[int64]splitWindowResult, len(windows))
+		for i, w := range windows {
+			md := base
+			if i == 1 {
+				tc.second(&md)
+			}
+			results[w.start] = splitWindowResult{window: w, response: DownloadFileResponse{Meta: FileFrameMeta{FileID: 1, Size: w.size, TrailerMetadata: &md}}}
+		}
+		got, err := aggregateSplitWindowResults(downloadBatchPlan{entry: ManifestEntry{ID: 1, Size: 12}}, windows, results)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Meta.TrailerMetadata == nil || got.Meta.TrailerMetadata.Changed != tc.want {
+			t.Fatalf("%s: aggregate metadata %+v, want Changed=%v", tc.name, got.Meta.TrailerMetadata, tc.want)
+		}
 	}
 }
 
@@ -5205,5 +5286,94 @@ func TestClientConnectionFaults(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 30*time.Millisecond || inj.Counts().InjectedByKind()["msg.delay"] == 0 {
 		t.Fatalf("delayed probe took %v with injections %v", elapsed, inj.Counts().InjectedByKind())
+	}
+}
+
+// A file sent in serial windows that is rewritten between two of them, with
+// its size and mtime restored, passes each window's own check. The windows'
+// trailers name different source versions, so the file is flagged changed.
+func TestGetFilesFlagsSourceChangedBetweenWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rewrite bool
+	}{{"untouched", false}, {"rewritten between windows", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctimeStuck atomic.Bool
+			root := t.TempDir()
+			path := filepath.Join(root, "big.bin")
+			if err := os.WriteFile(path, []byte("abcdefghijkl"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st := store.NewStore()
+			t.Cleanup(st.Close)
+			addr := startRealKeepAliveServer(t, intftcp.ServerOptions{Deps: intftcp.NewRuntimeDeps(st, intftcp.WithRoot(root))})
+			client := NewClient(addr, WithFileRequestWindowBytes(12))
+			defer client.Close()
+			ctx := context.Background()
+			manifestResp, err := client.GetManifest(ctx, GetManifestRequest{Directory: "/", Mode: "fast", LinkMbps: 100, Concurrency: 1})
+			if err != nil {
+				t.Fatalf("GetManifest: %v", err)
+			}
+			var fileIDs []uint64
+			for _, entry := range manifestResp.Manifest.Entries {
+				if entry.Type == intencoding.EntryTypeFile {
+					fileIDs = append(fileIDs, entry.ID)
+				}
+			}
+			resp, err := client.GetFiles(ctx, GetFilesRequest{
+				Manifest:           manifestResp.Manifest,
+				FileIDs:            fileIDs,
+				BatchMaxBytes:      4,
+				SplitWindowWorkers: 1,
+				OutputWriter: func(_ ManifestEntry, offset int64) (io.WriteCloser, func() error, error) {
+					syncOutput := func() error { return nil }
+					if offset == 0 && tc.rewrite {
+						// Runs after the first window's trailer and before
+						// the next window opens the file.
+						syncOutput = func() error {
+							info, err := os.Stat(path)
+							if err != nil {
+								return err
+							}
+							// A later timestamp tick than the first open's.
+							time.Sleep(10 * time.Millisecond)
+							if err := os.WriteFile(path, []byte("ABCDEFGHIJKL"), 0o644); err != nil {
+								return err
+							}
+							if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+								return err
+							}
+							// A filesystem with coarse timestamps can leave
+							// ctime in the same tick; the test then proves
+							// nothing.
+							after, err := os.Stat(path)
+							if err != nil {
+								return err
+							}
+							before, _ := sysio.VersionOf(info)
+							now, _ := sysio.VersionOf(after)
+							ctimeStuck.Store(before.CtimeNS == now.CtimeNS)
+							return nil
+						}
+					}
+					return struct {
+						io.Writer
+						io.Closer
+					}{io.Discard, io.NopCloser(nil)}, syncOutput, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("GetFiles: %v", err)
+			}
+			if ctimeStuck.Load() {
+				t.Skip("the rewrite did not move ctime on this filesystem")
+			}
+			if len(resp.Files) != 1 || resp.Files[0].Meta.TrailerMetadata == nil {
+				t.Fatalf("unexpected response %+v", resp.Files)
+			}
+			if changed := resp.Files[0].Meta.TrailerMetadata.Changed; changed != tc.rewrite {
+				t.Fatalf("Changed = %v, want %v", changed, tc.rewrite)
+			}
+		})
 	}
 }

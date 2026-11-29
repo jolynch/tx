@@ -22,6 +22,7 @@ import (
 	"github.com/jolynch/tx/internal/events"
 	"github.com/jolynch/tx/internal/faults"
 	"github.com/jolynch/tx/internal/filexfer/encoding"
+	"github.com/jolynch/tx/internal/sysio"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/unix"
 )
@@ -213,6 +214,101 @@ func TestStreamSendItemAdaptiveIncompressibleStaysUncompressed(t *testing.T) {
 		if comp != "none" {
 			t.Fatalf("incompressible frame %d used %q; background probes must stay off the wire", i, comp)
 		}
+	}
+}
+
+// writeHook calls hook once, before its first write reaches w.
+type writeHook struct {
+	w    io.Writer
+	hook func()
+}
+
+func (h *writeHook) Write(p []byte) (int, error) {
+	if h.hook != nil {
+		h.hook()
+		h.hook = nil
+	}
+	return h.w.Write(p)
+}
+
+// TestStreamSendItemFlagsSourceChange checks that SEND stats a window's
+// source again before its terminal trailer: a file written while its
+// window streams carries meta:changed=1, and an untouched one does not.
+func TestStreamSendItemFlagsSourceChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify bool
+	}{{"untouched", false}, {"written mid-window", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "f")
+			if err := os.WriteFile(path, []byte("hello world"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			deps := &mockDeps{filePath: path}
+			var out bytes.Buffer
+			w := &writeHook{w: &out}
+			if tc.modify {
+				w.hook = func() {
+					// A later timestamp tick than the open's.
+					time.Sleep(10 * time.Millisecond)
+					if err := os.WriteFile(path, []byte("HELLO WORLD"), 0o644); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if _, err := streamSendItem(context.Background(), unbufferedSendOutput(w), deps, "tx-change", sendItem{FileID: 3, Comp: "none", Path: path}, mustFileRef(t, deps, 3, path), defaultZeroCopyMinFrameBytes); err != nil {
+				t.Fatalf("streamSendItem: %v", err)
+			}
+			if got := strings.Contains(out.String(), "meta:changed=1"); got != tc.modify {
+				t.Fatalf("trailer flags change = %v, want %v: %q", got, tc.modify, out.String())
+			}
+		})
+	}
+}
+
+// TestStreamSendItemReportsSplitWindowVersion checks that a window covering
+// part of a file reports the ctime it opened the source at, so the client
+// can compare the versions a file's windows read, and that a whole-file
+// window does not.
+func TestStreamSendItemReportsSplitWindowVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, ok := sysio.VersionOf(info)
+	if !ok {
+		t.Skip("no stat result on this platform")
+	}
+	want := " meta:ctime_ns=" + strconv.FormatInt(open.CtimeNS, 10) + "\n"
+	for _, tc := range []struct {
+		name         string
+		offset, size int64
+		split        bool
+	}{
+		{"whole file", 0, 0, false},
+		{"whole file, explicit size", 0, 11, false},
+		{"first window", 0, 5, true},
+		{"middle window", 3, 5, true},
+		{"last window", 5, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := &mockDeps{filePath: path}
+			var out bytes.Buffer
+			item := sendItem{FileID: 3, Offset: tc.offset, Size: tc.size, Comp: "none", Path: path}
+			if _, err := streamSendItem(context.Background(), unbufferedSendOutput(&out), deps, "tx-version", item, mustFileRef(t, deps, 3, path), defaultZeroCopyMinFrameBytes); err != nil {
+				t.Fatalf("streamSendItem: %v", err)
+			}
+			if got := strings.Contains(out.String(), want); got != tc.split {
+				t.Fatalf("trailer carries %q = %v, want %v: %q", want, got, tc.split, out.String())
+			}
+			if !tc.split && strings.Contains(out.String(), "meta:ctime_ns=") {
+				t.Fatalf("whole-file trailer carries a version: %q", out.String())
+			}
+		})
 	}
 }
 

@@ -37,7 +37,10 @@ type startArgs struct {
 	progressTargets     []filexfer.ProgressTarget
 	progressInterval    time.Duration
 	metadataFailures    *metadataFailureCollector
-	stats               *txstats.Recorder
+	// sourceChanges marks files whose source changed while being sent;
+	// nil makes the phase use its own.
+	sourceChanges *sourceChangeMarker
+	stats         *txstats.Recorder
 	// client is the copy's shared client; nil makes the phase build its own.
 	client *tx.Client
 }
@@ -277,6 +280,9 @@ func runStartCLI(serverURL string, args []string, stdout io.Writer, stderr io.Wr
 }
 
 func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Writer) (code int) {
+	if cfg.sourceChanges == nil {
+		cfg.sourceChanges = &sourceChangeMarker{}
+	}
 	outputMu := &sync.Mutex{}
 	stdout = &synchronizedWriter{mu: outputMu, w: stdout}
 	stderr = &synchronizedWriter{mu: outputMu, w: stderr}
@@ -507,6 +513,7 @@ func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Write
 			}
 			return &countingWriter{Writer: w, total: &totalCopied}, syncFn, nil
 		}
+		changedBefore := cfg.sourceChanges.count()
 		startResp, err := downloadManifestFiles(manifestDownloadConfig{
 			Client:             client,
 			Manifest:           manifest,
@@ -537,6 +544,9 @@ func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Write
 					}
 					return
 				}
+				if !cfg.discard {
+					cfg.sourceChanges.markIfChanged(stderr, "copy", destPath, entry.Mtime, evt.File.Meta.TrailerMetadata)
+				}
 				persistFileDone(evt.File.Meta.FileID, entry.Size)
 				markMetadataDone(evt.File.Meta.FileID)
 				if cfg.verbosity >= 2 {
@@ -563,6 +573,7 @@ func runStart(serverURL string, cfg startArgs, stdout io.Writer, stderr io.Write
 			fmt.Fprintf(stderr, "start failed: %v\n", err)
 			return 1
 		}
+		cfg.sourceChanges.report(stderr, "copy", changedBefore)
 		completed += int64(startResp.Downloaded)
 		totalTransferred += startResp.TransferredBytes
 		for _, startErr := range startResp.Errors {

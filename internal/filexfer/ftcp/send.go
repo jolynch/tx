@@ -121,6 +121,12 @@ type frameStreamArgs struct {
 	// goroutine when the core budget has them free. The window's
 	// encoding.FrameWidth sets it.
 	CompressWide bool
+	// SourceFD and OpenVersion let a terminal frame check, after its
+	// window's last read, that the source did not change since the window
+	// opened it. CheckChange turns the check on.
+	CheckChange bool
+	SourceFD    int
+	OpenVersion sysio.FileVersion
 }
 
 type frameStreamStats struct {
@@ -444,6 +450,7 @@ func streamSendWindow(ctx context.Context, out *sendOutput, deps Deps, txferID s
 	if err != nil {
 		return sentItem{}, protocolErr{code: "INTERNAL", message: "failed to stat file"}
 	}
+	openVersion, checkChange := sysio.VersionOf(fileInfo)
 	entryType := fileRef.EntryType
 	if entryType == 0 {
 		entryType = encoding.EntryTypeFile
@@ -510,6 +517,14 @@ func streamSendWindow(ctx context.Context, out *sendOutput, deps Deps, txferID s
 		fileEnd = min(fileEnd, fileRef.FileSize)
 	}
 	saveState := adaptive && item.Offset+windowLen < fileEnd
+	// A split window is one the request made smaller than the registered
+	// file, judged by the request rather than the size at open, so a file
+	// that shrank since TXFER still reports its version.
+	splitEnd := fileEnd
+	if fileRef.FileSize >= 0 {
+		splitEnd = fileRef.FileSize
+	}
+	splitWindow := item.Offset > 0 || item.Offset+windowLen < splitEnd
 	// local is this window's view of the file's adaptive state; currentMode
 	// is the codec of its next frame.
 	local := policy.FileCompression{Mode: initialCompressionMode(item.Comp)}
@@ -634,6 +649,12 @@ func streamSendWindow(ctx context.Context, out *sendOutput, deps Deps, txferID s
 		var terminalMD *encoding.FileFrameMetadata
 		if isTerminal {
 			md := encoding.CollectFileFrameMetadata(fileRef.Path, fileInfo)
+			// A window covering part of the file reports the version it
+			// opened, since a change between two windows falls outside
+			// both windows' own checks.
+			if checkChange && splitWindow {
+				md.CtimeNS, md.HasCtime = openVersion.CtimeNS, true
+			}
 			terminalMD = &md
 		}
 
@@ -657,6 +678,9 @@ func streamSendWindow(ctx context.Context, out *sendOutput, deps Deps, txferID s
 			Faults:        inj,
 			Timed:         scope.Sink.Enabled() || decide,
 			CompressWide:  width.Wide(frameComp),
+			CheckChange:   checkChange && isTerminal,
+			SourceFD:      int(fd.Fd()),
+			OpenVersion:   openVersion,
 		}
 
 		if decide && (compressPolicy.BackgroundPending() || (cursor/defaultFileFrameLogicalSize)%sendSniffEvery == 0) {

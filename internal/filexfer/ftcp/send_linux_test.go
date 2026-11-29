@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/jolynch/tx/internal/faults"
 	"github.com/jolynch/tx/internal/filexfer/encoding"
 	"github.com/jolynch/tx/internal/filexfer/limit"
+	"github.com/jolynch/tx/internal/sysio"
 	"github.com/zeebo/xxh3"
 	"golang.org/x/sys/unix"
 )
@@ -472,8 +474,10 @@ func TestSendSiteGateCounts(t *testing.T) {
 			mustFileRef(t, deps, 1, path), defaultZeroCopyMinFrameBytes); err != nil {
 			t.Fatal(err)
 		}
+		// Two fstats: one at open, one after the window's last read to check
+		// the source did not change.
 		c := inj.Counts()
-		if c.Opens[faults.SiteSendOpen] != 1 || c.Sys[faults.SysFstat] != 1 || c.Reads[faults.SiteSendRead] != 1 {
+		if c.Opens[faults.SiteSendOpen] != 1 || c.Sys[faults.SysFstat] != 2 || c.Reads[faults.SiteSendRead] != 1 {
 			t.Fatalf("SEND item counts %+v", c)
 		}
 	})
@@ -769,5 +773,75 @@ func TestSendItemDirectIOFramesAndFallback(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestCheckSourceChanged checks that a window's terminal trailer flags a
+// source whose size, mtime, or ctime moved after the window opened it, or
+// that it cannot stat again, and leaves an unchanged one alone.
+func TestCheckSourceChanged(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inj     *faults.Injector
+		modify  func(t *testing.T, path string, f *os.File)
+		changed bool
+	}{
+		{"unchanged", nil, func(*testing.T, string, *os.File) {}, false},
+		{"grew", nil, func(t *testing.T, _ string, f *os.File) {
+			if _, err := f.WriteAt([]byte("more"), 5); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"rewritten, mtime restored", nil, func(t *testing.T, path string, f *os.File) {
+			info, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt([]byte("HELLO"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"fstat fails", faults.New(faults.Config{Seed: 1, Specs: map[faults.Family]string{faults.FamilySys: "fstat.fail=1"}}), func(*testing.T, string, *os.File) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "f")
+			if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			open, ok := sysio.VersionOf(info)
+			if !ok {
+				t.Fatal("no stat result")
+			}
+			// Let a write land in a later timestamp tick than the open's.
+			time.Sleep(10 * time.Millisecond)
+			tc.modify(t, path, f)
+			md := &encoding.FileFrameMetadata{Size: 5, MtimeNS: open.MtimeNS, Mode: "0644"}
+			got := checkSourceChanged(frameStreamArgs{CheckChange: true, SourceFD: int(f.Fd()), OpenVersion: open, Faults: tc.inj}, md)
+			if got.Changed != tc.changed {
+				t.Fatalf("Changed = %v, want %v", got.Changed, tc.changed)
+			}
+			if !tc.changed && got != md {
+				t.Fatal("an unchanged source must return the trailer metadata as is")
+			}
+			if md.Changed {
+				t.Fatal("checkSourceChanged modified the caller's metadata")
+			}
+			line := string(appendMetadataTrailerTokens(nil, got))
+			if strings.Contains(line, "meta:changed=1") != tc.changed {
+				t.Fatalf("trailer tokens %q, want meta:changed=1 only when changed", line)
+			}
+		})
 	}
 }

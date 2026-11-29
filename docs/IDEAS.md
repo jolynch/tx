@@ -6,6 +6,12 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Bugs
 
+- **A resume does not compare split windows across runs.** Windows a resume
+  skips, because an earlier run received them, report no version, so a
+  writer that changes the file between runs and restores its size and mtime
+  leaves a mix of old and new windows. Keeping each received window's
+  `meta:ctime_ns` in the `.tx/` progress state and comparing it with the
+  resumed windows would close this.
 - **Some recovery losses of chained windows go uncharged.** A validation
   frame whose decision is skipped because another window holds the chain
   is never charged its validation loss, and a claimed check frame whose
@@ -172,6 +178,17 @@ instead of widening the current change; remove an entry when it ships.
   `RLIMIT_NOFILE` and fail the next open or dial. Past a fraction of the
   limit, `SyncOutput` could sync inline instead, slowing the download rather
   than failing it.
+- **Sync a split file once, through its earliest descriptor.** Each window
+  of a split file enqueues its own descriptor, and batch dedupe keeps the
+  first one in the batch, which may have opened after an earlier window's
+  writeback failed. fdatasync reports a writeback error only to descriptors
+  opened before it, so that error can be lost. Holding a dup of the file's
+  first descriptor and syncing it once, after the last window, fixes that and
+  replaces one sync per window with one per file.
+- **Start a SYNC's downloads while the walk streams.** The client computes
+  the delta only once the whole SYNC response has arrived. New and stale
+  entries could start downloading from `OnEntry` as the server's walk finds
+  them, with only removals waiting for the end of the walk.
 - **Feed the fdatasync pool per file.** Batching now only delays the pool:
   workers idle while the next batch fills. Handing each file over on arrival,
   deduped against queued and in-flight inodes, would start syncs sooner.

@@ -346,6 +346,15 @@ func runGetCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 		failf(stderr, stats, "get failed: %v", err)
 		return 1
 	}
+	if meta := downloadResp.Meta.TrailerMetadata; meta != nil && meta.Changed {
+		// A get keeps no state to fetch the file again from, so it marks
+		// the file stale for a later copy and fails.
+		if !isDiscardDestination(outputPath) {
+			_ = invalidateForRefetch(outputPath, entry.Mtime)
+		}
+		failf(stderr, stats, "get failed: %s changed on the source while being sent; run the get again", outputPath)
+		return 1
+	}
 	if cacheLoadEnabled {
 		touchGetCache(outputPath, entry, cacheLoadBudget, stderr)
 	}

@@ -51,6 +51,22 @@ copy-verify-meta: [ok] total=<n> files=<n> hardlinks=<n> symlinks=<n> dirs=<n>
 Metadata verification catches truncated writes, missing files, permission drift,
 and link-target drift without rereading file contents.
 
+### Sources that change during a copy
+
+`SEND` stats each window's source again after its last read. When the size,
+mtime, or ctime moved, the trailer carries `meta:changed=1`, and the client
+sets the file's mtime to a value that never matches the source, the same mark
+a failed data verify leaves. The closing `SYNC` then compares against the
+destination and fetches the file again in the same run. Without a closing
+`SYNC` (`--verify none`), the copy exits 1 and the next run fetches it. ctime
+catches a writer that restores the mtime, which the `SYNC` comparison of
+size, mtime, and mode alone would miss.
+
+A file sent in several windows can change after one window's check and
+before the next window opens it. Each partial window's trailer therefore
+names the size, mtime, and ctime it opened the source at, and the client
+marks the file changed when two windows name different versions.
+
 ## Data Verification
 
 Data verification extends the metadata pass. Available modes are:

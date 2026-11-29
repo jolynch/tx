@@ -50,6 +50,15 @@ type FileFrameMetadata struct {
 	GID     string
 	User    string
 	Group   string
+	// Changed reports that the source changed while its window was read,
+	// so the bytes sent may mix two versions.
+	Changed bool
+	// CtimeNS is the ctime the window opened the source at, sent only when
+	// HasCtime is set: by a window that covers part of a file. With Size and
+	// MtimeNS it names the version the window read, so the client can tell
+	// that a file's windows read different versions.
+	CtimeNS  int64
+	HasCtime bool
 }
 
 func CollectFileFrameMetadata(path string, info os.FileInfo) FileFrameMetadata {
@@ -73,7 +82,7 @@ func CollectFileFrameMetadata(path string, info os.FileInfo) FileFrameMetadata {
 }
 
 func (m FileFrameMetadata) trailerTokens() []string {
-	return []string{
+	tokens := []string{
 		fmt.Sprintf("meta:size=%d", m.Size),
 		fmt.Sprintf("meta:mtime_ns=%d", m.MtimeNS),
 		fmt.Sprintf("meta:mode=%s", m.Mode),
@@ -82,6 +91,13 @@ func (m FileFrameMetadata) trailerTokens() []string {
 		fmt.Sprintf("meta:user=%s", strings.ReplaceAll(m.User, " ", "_")),
 		fmt.Sprintf("meta:group=%s", strings.ReplaceAll(m.Group, " ", "_")),
 	}
+	if m.Changed {
+		tokens = append(tokens, "meta:changed=1")
+	}
+	if m.HasCtime {
+		tokens = append(tokens, fmt.Sprintf("meta:ctime_ns=%d", m.CtimeNS))
+	}
+	return tokens
 }
 
 type WriteArgs struct {
