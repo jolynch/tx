@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/jolynch/tx"
@@ -114,4 +115,43 @@ func markEntriesForRefetch(stderr io.Writer, prefix, root string, ids *idset.Set
 		}
 	}
 	m.finish()
+}
+
+// sourceChangeMarker marks files the server reports changed while it sent
+// them: their bytes may mix two versions. A marked file's mtime no longer
+// matches the source, so the next SYNC round, or the next run, fetches it
+// again. It is safe for concurrent use and counts across a copy's phases.
+type sourceChangeMarker struct {
+	marked atomic.Int64
+}
+
+// markIfChanged marks the file at path when meta says its source changed.
+// mtimeNS is the manifest's mtime for the file. A failure to mark prints a
+// warning: the file then keeps metadata that matches, and only data
+// verification can find it.
+func (m *sourceChangeMarker) markIfChanged(stderr io.Writer, prefix, path string, mtimeNS int64, meta *tx.FileTrailerMetadata) {
+	if meta == nil || !meta.Changed {
+		return
+	}
+	if err := invalidateForRefetch(path, mtimeNS); err != nil {
+		fmt.Fprintf(stderr, "%s: WARNING: %s changed on the source while it was sent, and could not be marked to fetch again: %v\n", prefix, path, err)
+		return
+	}
+	m.marked.Add(1)
+}
+
+// count returns how many files it has marked.
+func (m *sourceChangeMarker) count() int64 { return m.marked.Load() }
+
+// report prints how many files were marked since before, if any.
+func (m *sourceChangeMarker) report(stderr io.Writer, prefix string, before int64) {
+	n := m.count() - before
+	if n == 0 {
+		return
+	}
+	noun := "files"
+	if n == 1 {
+		noun = "file"
+	}
+	fmt.Fprintf(stderr, "%s: %d %s changed on the source while being sent; marked to fetch again\n", prefix, n, noun)
 }

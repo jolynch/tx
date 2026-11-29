@@ -368,6 +368,7 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 	}
 	hasPriorState := pathExists(ps.ServerManifestPath)
 	metadataFailures := &metadataFailureCollector{}
+	sourceChanges := &sourceChangeMarker{}
 	copyVerbosity := verbosityFromFlags(cfg.progress, cfg.verbose)
 
 	transferCfg := transferArgs{
@@ -435,6 +436,7 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 			progressTargets:     progressTargets,
 			progressInterval:    progressInterval,
 			metadataFailures:    metadataFailures,
+			sourceChanges:       sourceChanges,
 			stats:               cfg.stats,
 			client:              cfg.client,
 		}
@@ -459,6 +461,7 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 			progressTargets:     progressTargets,
 			progressInterval:    progressInterval,
 			metadataFailures:    metadataFailures,
+			sourceChanges:       sourceChanges,
 			stats:               cfg.stats,
 			client:              cfg.client,
 		}
@@ -482,11 +485,16 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 			auth,
 			ackEvery, compress, fsyncInterval, probeBytes,
 			progressTargets, progressInterval,
-			metadataFailures,
+			metadataFailures, sourceChanges,
 			stdout, stderr,
 		); code != 0 {
 			return code
 		}
+	} else if n := sourceChanges.count(); n > 0 {
+		// Without the closing SYNC nothing fetches the marked files in this
+		// run, so the destination is known wrong until the next one.
+		fmt.Fprintf(stderr, "copy: %d files changed on the source while being sent; rerun the copy to fetch them again\n", n)
+		return 1
 	}
 
 	exitCode := 0
@@ -622,6 +630,7 @@ func runEndOfCopyConvergence(
 	progressTargets []filexfer.ProgressTarget,
 	progressInterval time.Duration,
 	metadataFailures *metadataFailureCollector,
+	sourceChanges *sourceChangeMarker,
 	stdout io.Writer,
 	stderr io.Writer,
 ) int {
@@ -657,10 +666,16 @@ func runEndOfCopyConvergence(
 		progressTargets:     progressTargets,
 		progressInterval:    progressInterval,
 		metadataFailures:    metadataFailures,
+		sourceChanges:       sourceChanges,
 		client:              cfg.client,
 		initialOldManifest:  saved,
 		cacheMap:            cacheMap,
 		logPrefix:           "copy-converge",
+	}
+	if sourceChanges.count() > 0 {
+		// The saved manifest says the marked files match; compare against
+		// the destination instead, so this SYNC fetches them again.
+		syncCfg.initialOldManifest = nil
 	}
 	return runSync(serverURL, syncCfg, stdout, stderr)
 }

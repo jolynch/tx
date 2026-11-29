@@ -302,6 +302,9 @@ func buildCLIFrameWithMetadata(fileID uint64, body []byte, offset int64, meta *t
 		if meta.GID != "" {
 			trailerParts = append(trailerParts, "meta:gid="+meta.GID)
 		}
+		if meta.Changed {
+			trailerParts = append(trailerParts, "meta:changed=1")
+		}
 	}
 	trailerPrefix := strings.Join(trailerParts, " ")
 	h := xxh3.New()
@@ -2470,6 +2473,84 @@ func TestRunCLICopyConvergeNoDrift(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "copy-converge: remote and local converged") {
 		t.Fatalf("expected convergence-success line, got: %s", stderr.String())
+	}
+}
+
+// TestRunCLICopySourceChangedRefetches checks what a copy does with a file
+// the server reports changed while being sent: with the closing SYNC it
+// fetches the file again in the same run and exits 0; without it, it marks
+// the file stale and exits 1; a get, which keeps no state, exits 1.
+func TestRunCLICopySourceChangedRefetches(t *testing.T) {
+	payload := []byte("hello")
+	entry := buildTestManifestEntry(1, int64(len(payload)), 100, 0o644, "a.txt")
+	for _, tc := range []struct {
+		name     string
+		args     func(url, dst string) []string
+		wantCode int
+		wantMsg  string
+		// refetched: the file ends with the source's mtime, not a stale one.
+		refetched bool
+	}{
+		{"copy with closing sync", func(url, dst string) []string {
+			return []string{"copy", "--progress=false", "--skip-fsync", "--verify=meta", "tx://" + url + "/remote", dst}
+		}, 0, "copy: 1 file changed on the source while being sent; marked to fetch again", true},
+		{"copy without verify", func(url, dst string) []string {
+			return []string{"copy", "--progress=false", "--skip-fsync", "--verify=none", "tx://" + url + "/remote", dst}
+		}, 1, "rerun the copy to fetch them again", false},
+		{"get", func(url, dst string) []string {
+			return []string{"get", "--progress=false", "--skip-fsync", "tx://" + url + "/remote/a.txt", filepath.Join(dst, "a.txt")}
+		}, 1, "changed on the source while being sent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := filepath.Join(t.TempDir(), "dst")
+			if tc.name == "get" {
+				if err := os.MkdirAll(dst, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			manifestRaw := buildTestManifestRaw("txcopy-changed", []string{entry})
+			var sends atomic.Int64
+			srv := newFTCPTestServer(t, func(req intftcp.Request, out io.Writer) error {
+				switch req.Verb {
+				case intftcp.VerbPROBE:
+					return writeCLIProbeResponse(req, out)
+				case intftcp.VerbTXFER:
+					if err := writeManifestResponse(out, manifestRaw); err != nil {
+						return err
+					}
+					_, err := io.WriteString(out, "OK\r\n")
+					return err
+				case intftcp.VerbSYNC:
+					return writeSyncResponse(out, "txcopy-changed", []string{entry}, nil)
+				case intftcp.VerbSEND:
+					// Only the first send of the file reports a change.
+					meta := &tx.FileTrailerMetadata{Size: int64(len(payload)), MtimeNS: 100, Mode: "0644", Changed: sends.Add(1) == 1}
+					_, err := io.WriteString(out, buildCLIFrameWithMetadata(1, payload, 0, meta))
+					return err
+				case intftcp.VerbACK:
+					_, err := io.WriteString(out, "OK\r\n")
+					return err
+				default:
+					return fmt.Errorf("unexpected verb: %v", req.Verb)
+				}
+			})
+			defer srv.Close()
+			var stdout, stderr bytes.Buffer
+			code := RunCLI(tc.args(srv.URL, dst), &stdout, &stderr)
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d: %s", code, tc.wantCode, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantMsg) {
+				t.Fatalf("stderr lacks %q: %s", tc.wantMsg, stderr.String())
+			}
+			info, err := os.Stat(filepath.Join(dst, "a.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.ModTime().UnixNano() == 100; got != tc.refetched {
+				t.Fatalf("a.txt mtime %d: refetched = %v, want %v (sends %d)", info.ModTime().UnixNano(), got, tc.refetched, sends.Load())
+			}
+		})
 	}
 }
 

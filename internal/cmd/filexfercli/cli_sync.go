@@ -37,7 +37,10 @@ type syncArgs struct {
 	progressTargets     []filexfer.ProgressTarget
 	progressInterval    time.Duration
 	metadataFailures    *metadataFailureCollector
-	stats               *txstats.Recorder
+	// sourceChanges marks files whose source changed while being sent;
+	// nil makes the phase use its own.
+	sourceChanges *sourceChangeMarker
+	stats         *txstats.Recorder
 	// client is the copy's shared client; nil makes the phase build its own.
 	client *tx.Client
 
@@ -88,6 +91,9 @@ func confirmSyncProceed(stderr io.Writer, newCount int, staleCount int, rmCount 
 }
 
 func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer) (code int) {
+	if cfg.sourceChanges == nil {
+		cfg.sourceChanges = &sourceChangeMarker{}
+	}
 	logPrefix := cfg.logPrefix
 	if logPrefix == "" {
 		logPrefix = "sync"
@@ -466,6 +472,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			failures = append(failures, err)
 			failuresMu.Unlock()
 		}
+		changedBefore := cfg.sourceChanges.count()
 		startResp, err := downloadManifestFiles(manifestDownloadConfig{
 			Client:             client,
 			Manifest:           mergedManifest,
@@ -499,6 +506,9 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 					}
 					return
 				}
+				if !cfg.skipWrite {
+					cfg.sourceChanges.markIfChanged(stderr, logPrefix, destPath, entry.Mtime, evt.File.Meta.TrailerMetadata)
+				}
 				persistFileDone(evt.File.Meta.FileID, entry.Size)
 				markMetadataDone(evt.File.Meta.FileID)
 				if cfg.verbosity >= 2 {
@@ -525,6 +535,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			fmt.Fprintf(stderr, "sync download failed: %v\n", err)
 			return 1
 		}
+		cfg.sourceChanges.report(stderr, logPrefix, changedBefore)
 		if len(pendingWork.files) > 0 {
 			completed += int64(startResp.Downloaded)
 			totalTransferred += startResp.TransferredBytes

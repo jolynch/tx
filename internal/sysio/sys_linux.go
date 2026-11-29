@@ -128,6 +128,35 @@ func FileID(inj *faults.Injector, fd int) (dev, ino uint64, err error) {
 	return uint64(st.Dev), st.Ino, nil
 }
 
+// FileVersion is what changes when a file's contents change: its size, mtime,
+// and ctime. A write that restores the mtime still moves the ctime.
+type FileVersion struct {
+	Size, MtimeNS, CtimeNS int64
+}
+
+// VersionOf returns the FileVersion in info, or false when info carries no
+// stat result.
+func VersionOf(info os.FileInfo) (FileVersion, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return FileVersion{}, false
+	}
+	return FileVersion{Size: st.Size, MtimeNS: st.Mtim.Nano(), CtimeNS: st.Ctim.Nano()}, true
+}
+
+// FstatVersion returns fd's FileVersion, behind the fstat gate. It does not
+// allocate.
+func FstatVersion(inj *faults.Injector, fd int) (FileVersion, error) {
+	if err := inj.Sys(faults.SysFstat); err != nil {
+		return FileVersion{}, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return FileVersion{}, err
+	}
+	return FileVersion{Size: st.Size, MtimeNS: st.Mtim.Nano(), CtimeNS: st.Ctim.Nano()}, nil
+}
+
 // Fdatasync flushes fd's data to stable storage, behind the fdatasync gate.
 func Fdatasync(inj *faults.Injector, fd int) error {
 	if err := inj.Sys(faults.SysFdatasync); err != nil {

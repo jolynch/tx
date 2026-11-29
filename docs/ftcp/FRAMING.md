@@ -230,6 +230,18 @@ The final trailer uses `next=0` as a terminal marker.
 `file-hash` is emitted on final trailer as the checksum token for the served request window.
 The final trailer also includes file metadata tokens:
 `meta:size`, `meta:mtime_ns`, `meta:mode`, `meta:uid`, `meta:gid`, `meta:user`, `meta:group`.
+A `SEND` final trailer adds `meta:changed=1` when the source's size, mtime,
+or ctime moved between the window's open and its last read, or the server
+could not stat it again. `meta:mtime_ns` then carries the new mtime. The
+window's bytes may mix two versions, so the client marks the file to fetch
+again. Clients that do not know the token ignore it.
+A `SEND` final trailer for a window that covers only part of the file adds
+`meta:ctime_ns=<ns>`, the ctime the window opened the source at. With
+`meta:size` and `meta:mtime_ns`, also taken at open, it names the version
+the window read. A client that finds two windows of one file naming
+different versions treats the file as changed, since a change between two
+windows falls outside each window's own check. A whole-file window omits
+the token, and a client compares only the windows that carry it.
 
 `TXFER` returns the manifest body as a sequence of `FX/1` + `FXT/1` frames
 that reuse the same wire grammar as `SEND`, with `file_id=0` reserved as a

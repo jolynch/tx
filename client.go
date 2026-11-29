@@ -475,6 +475,16 @@ type FileTrailerMetadata struct {
 	GID     string
 	User    string
 	Group   string
+	// Changed reports that the source changed while the server read it, so
+	// the received bytes may mix two versions and the file needs fetching
+	// again. For a file sent in several windows it is set when any window's
+	// was, or when two windows read different versions of the source.
+	Changed bool
+	// CtimeNS is the source's ctime when the window opened it, present
+	// (HasCtime) only for a window that covers part of a file. With Size
+	// and MtimeNS it names the version that window read.
+	CtimeNS  int64
+	HasCtime bool
 }
 
 type FileFrameMeta struct {
@@ -2277,6 +2287,12 @@ func (c *Client) downloadSplitWindowTraced(
 	}, nil
 }
 
+// sameSourceVersion reports whether two windows' trailers name the same
+// source version: equal size, mtime, and ctime.
+func sameSourceVersion(a, b *FileTrailerMetadata) bool {
+	return a.Size == b.Size && a.MtimeNS == b.MtimeNS && a.CtimeNS == b.CtimeNS
+}
+
 func aggregateSplitWindowResults(
 	plan downloadBatchPlan,
 	windows []splitWindow,
@@ -2292,6 +2308,10 @@ func aggregateSplitWindowResults(
 			Offset: plan.resumeFrom,
 		},
 	}
+	changed := false
+	// version is the first source version a window reported; a window that
+	// read another one means the file mixes two versions.
+	var version *FileTrailerMetadata
 	for idx, window := range windows {
 		result, ok := results[window.start]
 		if !ok {
@@ -2320,10 +2340,25 @@ func aggregateSplitWindowResults(
 			}
 			aggregate.Meta.CompCounts[meta.Comp]++
 		}
+		if tm := meta.TrailerMetadata; tm != nil {
+			if tm.Changed {
+				changed = true
+			}
+			if tm.HasCtime {
+				if version == nil {
+					version = tm
+				} else if !sameSourceVersion(version, tm) {
+					changed = true
+				}
+			}
+		}
 		if idx == len(windows)-1 {
 			aggregate.Meta.TrailerTS = meta.TrailerTS
 			aggregate.Meta.TrailerMetadata = cloneTrailerMetadata(meta.TrailerMetadata)
 		}
+	}
+	if changed && aggregate.Meta.TrailerMetadata != nil {
+		aggregate.Meta.TrailerMetadata.Changed = true
 	}
 	if len(aggregate.Meta.CompCounts) == 1 {
 		for comp := range aggregate.Meta.CompCounts {
@@ -3947,6 +3982,16 @@ func parseFXTrailer(line string) (frameTrailer, error) {
 				hasMeta = true
 			case "group":
 				meta.Group = val
+				hasMeta = true
+			case "changed":
+				meta.Changed = val == "1"
+				hasMeta = true
+			case "ctime_ns":
+				ctimeVal, parseErr := strconv.ParseInt(val, 10, 64)
+				if parseErr != nil || ctimeVal < 0 {
+					return frameTrailer{}, errors.New("invalid trailer meta:ctime_ns")
+				}
+				meta.CtimeNS, meta.HasCtime = ctimeVal, true
 				hasMeta = true
 			}
 		}

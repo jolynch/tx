@@ -343,6 +343,10 @@ response reveals, and retries up to 3 rounds. It fails with
 `--cache-load`, the closing `SYNC` also carries `cache-map=recv` so the server
 can converge its page cache back to the pre-transfer snapshot.
 
+A file the server reports changed while being sent is marked to fetch again:
+the closing `SYNC` fetches it in the same run, `copy --verify none` exits 1
+so a rerun fetches it, and `get` exits 1.
+
 A sync that finds every file current still checks the destination root and
 reapplies its mode and mtime if they differ from the source's, so a run whose
 directory metadata step failed is repaired by the next one.

@@ -95,6 +95,24 @@ func appendFrameTrailerLine(dst []byte, fileID uint64, ts int64, next int64, win
 	return append(dst, '\n')
 }
 
+// checkSourceChanged stats the source again after the window's last read. If
+// its size, mtime, or ctime moved since the window opened it, or the stat
+// fails, it returns a copy of md marked Changed, carrying the new mtime when
+// it has one, so the client fetches the file again instead of trusting
+// bytes that may mix two versions.
+func checkSourceChanged(args frameStreamArgs, md *encoding.FileFrameMetadata) *encoding.FileFrameMetadata {
+	now, err := sysio.FstatVersion(args.Faults, args.SourceFD)
+	if err == nil && now == args.OpenVersion {
+		return md
+	}
+	changed := *md
+	changed.Changed = true
+	if err == nil {
+		changed.MtimeNS = now.MtimeNS
+	}
+	return &changed
+}
+
 // appendMetadataTrailerTokens appends the space-prefixed meta: tokens of a
 // terminal trailer. Spaces in user and group names become underscores, since
 // tokens are space-separated.
@@ -112,7 +130,15 @@ func appendMetadataTrailerTokens(dst []byte, metadata *encoding.FileFrameMetadat
 	dst = append(dst, " meta:user="...)
 	dst = appendSpacesAsUnderscores(dst, metadata.User)
 	dst = append(dst, " meta:group="...)
-	return appendSpacesAsUnderscores(dst, metadata.Group)
+	dst = appendSpacesAsUnderscores(dst, metadata.Group)
+	if metadata.Changed {
+		dst = append(dst, " meta:changed=1"...)
+	}
+	if metadata.HasCtime {
+		dst = append(dst, " meta:ctime_ns="...)
+		dst = strconv.AppendInt(dst, metadata.CtimeNS, 10)
+	}
+	return dst
 }
 
 func appendSpacesAsUnderscores(dst []byte, s string) []byte {
@@ -515,9 +541,13 @@ func writeFrameTrailer(out io.Writer, args frameStreamArgs, writeLatency *time.D
 	if err != nil {
 		return "", err
 	}
+	md := args.TerminalMD
+	if md != nil && args.CheckChange {
+		md = checkSourceChanged(args, md)
+	}
 	// One clock read stamps the trailer and starts the write timing.
 	now := time.Now()
-	line := appendFrameTrailerLine((*buf)[:0], args.FileID, now.UnixMilli(), args.Next, windowHashToken, args.TerminalMD)
+	line := appendFrameTrailerLine((*buf)[:0], args.FileID, now.UnixMilli(), args.Next, windowHashToken, md)
 	_, err = out.Write(line)
 	bufpool.Put(buf)
 	if err != nil {
