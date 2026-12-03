@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/jolynch/tx/internal/faults"
+	"github.com/jolynch/tx/internal/filexfer/encoding"
 	"github.com/jolynch/tx/internal/filexfer/store"
 	"github.com/jolynch/tx/internal/pagecache"
 )
@@ -32,7 +33,7 @@ const (
 	TransferStateMissing = store.TransferStateMissing
 )
 
-// Deps is everything a handler needs: the transfer store, plus the two
+// Deps is everything a handler needs: the transfer store, plus the
 // server-side concerns that are not the store's business.
 type Deps interface {
 	store.Interface
@@ -48,15 +49,20 @@ type Deps interface {
 	EnqueueCacheRestoreBatch(txferID string, items []pagecache.TouchEntry)
 
 	Root() string
+
+	// WalkTree yields the manifest entries under root in walk order for
+	// TXFER and SYNC.
+	WalkTree(root string, fn func(encoding.WalkResult) error) error
 }
 
 // runtimeDeps embeds the store, so every store method is promoted rather
-// than forwarded by hand. Only the two non-store responsibilities below
-// need implementing.
+// than forwarded by hand. Only the non-store responsibilities below need
+// implementing.
 type runtimeDeps struct {
 	store.Interface
 	rootDir string
 	pool    *pagecache.RestoreWorkerPool
+	walk    encoding.Walker
 }
 
 // RuntimeDepsOption configures the dependency set built by NewRuntimeDeps.
@@ -78,6 +84,12 @@ func WithPool(pool *pagecache.RestoreWorkerPool) RuntimeDepsOption {
 	return func(d *runtimeDeps) { d.pool = pool }
 }
 
+// WithWalker replaces the filesystem walk behind TXFER and SYNC manifests.
+// Benchmarks use it to walk a synthetic tree; nil keeps the filesystem.
+func WithWalker(walk encoding.Walker) RuntimeDepsOption {
+	return func(d *runtimeDeps) { d.walk = walk }
+}
+
 // NewRuntimeDeps builds the dependency set around st. The store is a
 // required argument rather than an option because there is no process-wide
 // fallback: whoever builds the deps owns the store and closes it.
@@ -90,6 +102,14 @@ func NewRuntimeDeps(st store.Interface, opts ...RuntimeDepsOption) Deps {
 }
 
 func (d runtimeDeps) Root() string { return d.rootDir }
+
+// WalkTree walks root through the configured walker, else the filesystem.
+func (d runtimeDeps) WalkTree(root string, fn func(encoding.WalkResult) error) error {
+	if d.walk != nil {
+		return d.walk(root, fn)
+	}
+	return encoding.WalkManifestEntries(root, fn)
+}
 
 // EnqueueCacheRestoreBatch forwards to the pool's SendBatch, which
 // spawns its own work-scoped producer goroutine and logs the batch's

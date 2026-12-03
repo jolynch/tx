@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jolynch/tx/internal/bench/dataset"
 )
@@ -66,6 +67,8 @@ type suiteCase struct {
 	Details *suiteCopyDetails `json:"details,omitempty"`
 
 	gridSize, gridCPUs, gridModes string
+	// timeout replaces suiteGoTimeout for a go case whose runs take longer.
+	timeout time.Duration
 }
 
 type suiteChart struct {
@@ -83,6 +86,7 @@ var suiteBetter = map[string]string{
 	"MiB/s": "inc", "files/s": "inc", "comp-ratio": "inc",
 	"core-s/GiB": "dec", "ratio": "dec", "allocs/op": "dec", "B/op": "dec",
 	"ns/op": "dec", "ns/ack": "dec", "copy_ns": "dec", "verify_ns": "dec",
+	"client-walk-ns/op": "dec", "server-walk-ns/op": "dec", "excess-ns/op": "dec", "peak-heap-B": "dec",
 }
 
 func chart(id, title string, metrics ...string) suiteChart {
@@ -112,7 +116,9 @@ type suiteProfile struct {
 	VerifyConc  int
 	// CompressedBytes is what each op of the compressed-transfer case copies.
 	CompressedBytes int64
-	SSD             []suiteCase
+	// SyncFiles is the tree size of the sync case's converged and delta runs.
+	SyncFiles int
+	SSD       []suiteCase
 }
 
 func ssdCase(id, label, size, mix string, bytes int64) suiteCase {
@@ -154,7 +160,7 @@ func suiteSettings(profile string) suiteProfile {
 		return suiteProfile{
 			CPUs: 2, Repeats: 1, BenchTime: "1x",
 			GridSize: "16MiB", GridCPUs: "2", GridEncrypt: "none", GridMinWall: "1ms",
-			VerifyBytes: 16 * suiteMiB, VerifyConc: 1, CompressedBytes: 64 * suiteMiB,
+			VerifyBytes: 16 * suiteMiB, VerifyConc: 1, CompressedBytes: 64 * suiteMiB, SyncFiles: 4 << 10,
 			SSD: []suiteCase{
 				ssdCase("ssd-small", "Small files", "16MiB", "rand=100%@16KiB", 16*suiteMiB),
 				ssdCase("ssd-large", "Large files", "32MiB", "rand=100%@16MiB", 32*suiteMiB),
@@ -166,7 +172,7 @@ func suiteSettings(profile string) suiteProfile {
 	return suiteProfile{
 		CPUs: 8, Repeats: 3, BenchTime: "1s",
 		GridSize: "256MiB", GridCPUs: "4,16", GridEncrypt: "none,aes,chacha20", GridMinWall: "5s",
-		VerifyBytes: 256 * suiteMiB, VerifyConc: 4, CompressedBytes: suiteGiB,
+		VerifyBytes: 256 * suiteMiB, VerifyConc: 4, CompressedBytes: suiteGiB, SyncFiles: 512 << 10,
 		SSD: []suiteCase{
 			ssdCase("ssd-small", "Small files", "2GiB", "rand=100%@16KiB", 2*suiteGiB),
 			ssdCase("ssd-large", "Large files", "40GiB", "rand=100%@2GiB", 40*suiteGiB),
@@ -200,6 +206,7 @@ func (p suiteProfile) cases() []suiteCase {
 	return append([]suiteCase{
 		grid,
 		compressed,
+		p.syncCase(),
 		bench("verify", "./internal/cmd/filexfercli",
 			"^BenchmarkVerifyInMemory$/^(4KiB|1MiB|16MiB)$/^cpus="+cpus+"$/^c="+conc+"$",
 			map[string]string{
@@ -282,6 +289,31 @@ func (p suiteProfile) compressedTransferCase(cpus int) suiteCase {
 		map[string]string{"TX_BENCH_COMPRESSED_BYTES": strconv.FormatInt(p.CompressedBytes, 10)},
 		chart("transfer-compressed", "Compressed transfer", "MiB/s", "core-s/GiB", "allocs/op", "comp-ratio"),
 		series...)
+}
+
+// suiteSyncTimeout bounds the sync case. In the full profile, the gp3 runs of
+// a 512Ki-file tree wait about 50 s per walk, so a converged or delta sync
+// takes about 105 s, and the case about 4.5 minutes per repeat.
+const suiteSyncTimeout = 25 * time.Minute
+
+// syncCase syncs generated nested trees in memory, with each side's walk
+// waiting the read latency of a warm cache, gp3, or i4i.
+func (p suiteProfile) syncCase() suiteCase {
+	var series []string
+	for _, scenario := range []string{"converged", "delta", "small"} {
+		for _, drive := range []string{"warm", "gp3", "i4i"} {
+			series = append(series, "BenchmarkSyncInMemory/"+scenario+"/drive="+drive)
+		}
+	}
+	c := p.goCase(p.CPUs, "sync", "./internal/cmd/filexfercli", "^BenchmarkSyncInMemory$",
+		map[string]string{"TX_BENCH_SYNC_FILES": strconv.Itoa(p.SyncFiles)},
+		chart("sync", "Sync", "ns/op", "client-walk-ns/op", "server-walk-ns/op", "excess-ns/op", "peak-heap-B"),
+		series...)
+	c.timeout = suiteSyncTimeout
+	// go test's own timeout, 10 minutes by default, must not stop it first.
+	pkg := c.Argv[len(c.Argv)-1]
+	c.Argv = append(c.Argv[:len(c.Argv)-1], "-timeout="+suiteSyncTimeout.String(), pkg)
+	return c
 }
 
 func checkSuiteIDs(cases []suiteCase) error {

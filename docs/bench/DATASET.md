@@ -61,10 +61,10 @@ Generation checks free space first and refuses to fill the filesystem past
 
 ### Sources
 
-| Source                     | Content |
-|----------------------------|---------|
-| `rand`                     | ChaCha8 stream (`math/rand/v2`) seeded with `xxh3(seed, part, index)`. Incompressible. |
-| `silesia[:a+b+…]`          | The named [Silesia](http://sun.aei.polsl.pl/~sdeor/silesia.html) corpus files, concatenated in the order given into a ring buffer. Each file starts at a seeded offset into the ring and repeats it, so files differ while staying realistically compressible. No names means `dickens+mozilla+mr+nci+ooffice+osdb+reymont+samba+sao+webster+xml+x-ray`. |
+| Source            | Content                                                                                                                                                                                                                                                                                                                                                  |
+|-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `rand`            | ChaCha8 stream (`math/rand/v2`) seeded with `xxh3(seed, part, index)`. Incompressible.                                                                                                                                                                                                                                                                   |
+| `silesia[:a+b+…]` | The named [Silesia](http://sun.aei.polsl.pl/~sdeor/silesia.html) corpus files, concatenated in the order given into a ring buffer. Each file starts at a seeded offset into the ring and repeats it, so files differ while staying realistically compressible. No names means `dickens+mozilla+mr+nci+ooffice+osdb+reymont+samba+sao+webster+xml+x-ray`. |
 
 `tx-bench` downloads Silesia originals from the [HTTPS mirror](https://mattmahoney.net/dc/silesia.html)
 and checks the archive's SHA-256 before extracting them into `--silesia-cache`
@@ -135,13 +135,13 @@ Example: `rand=40%@1GiB,silesia:osdb+dickens=30%@16MiB,rand=30%@4KiB..256KiB`.
 
 `--profile` names a preset mix. `--mix` overrides it.
 
-| Profile          | Mix |
-|------------------|-----|
-| `mixed` (default)| `rand=40%@1GiB,silesia:osdb+dickens+nci+xml=30%@16MiB,rand=30%@4KiB..256KiB` |
-| `small`          | `rand=100%@4KiB..64KiB` |
-| `large`          | `rand=100%@2GiB` |
-| `random`         | `rand=100%@16MiB` |
-| `compressible`   | `silesia=100%@16MiB` |
+| Profile           | Mix                                                                          |
+|-------------------|------------------------------------------------------------------------------|
+| `mixed` (default) | `rand=40%@1GiB,silesia:osdb+dickens+nci+xml=30%@16MiB,rand=30%@4KiB..256KiB` |
+| `small`           | `rand=100%@4KiB..64KiB`                                                      |
+| `large`           | `rand=100%@2GiB`                                                             |
+| `random`          | `rand=100%@16MiB`                                                            |
+| `compressible`    | `silesia=100%@16MiB`                                                         |
 
 At the default `10GiB`, `mixed` is 4 × 1GiB, 192 × 16MiB, and about 52k small
 files.
@@ -150,11 +150,11 @@ files.
 
 `--size` sets the dataset total.
 
-| Form       | Meaning |
-|------------|---------|
-| `10GiB`    | Absolute bytes (`encoding.ParseByteSize` units) |
-| `25%mem`   | Percent of MemTotal; above 100% guarantees a dataset larger than the page cache |
-| `10%disk`  | Percent of the capacity of the filesystem holding `BENCH_DIR` |
+| Form      | Meaning                                                                         |
+|-----------|---------------------------------------------------------------------------------|
+| `10GiB`   | Absolute bytes (`encoding.ParseByteSize` units)                                 |
+| `25%mem`  | Percent of MemTotal; above 100% guarantees a dataset larger than the page cache |
+| `10%disk` | Percent of the capacity of the filesystem holding `BENCH_DIR`                   |
 
 `--fill N%` replaces `--size`; giving both is a usage error. It sizes the
 dataset so that the filesystem holding `BENCH_DIR` ends up N% used:
@@ -201,14 +201,14 @@ tab-separated:
 <type>\t<mode>\t<size>\t<hash>\t<mtime_ns>\t<path>\n
 ```
 
-| Field      | Value |
-|------------|-------|
-| `type`     | `f` file, `d` directory, `l` symlink, `h` hardlink to an earlier `f` |
-| `mode`     | Permission bits in octal (`0644`); `-` for `l` |
-| `size`     | Bytes for `f` and `h`; `0` otherwise |
+| Field      | Value                                                                                                                        |
+|------------|------------------------------------------------------------------------------------------------------------------------------|
+| `type`     | `f` file, `d` directory, `l` symlink, `h` hardlink to an earlier `f`                                                         |
+| `mode`     | Permission bits in octal (`0644`); `-` for `l`                                                                               |
+| `size`     | Bytes for `f` and `h`; `0` otherwise                                                                                         |
 | `hash`     | `xxh128:<hex32>` for `f`; the link target for `l`; for `h`, the path of the group's first entry in sorted order; `-` for `d` |
-| `mtime_ns` | Modification time in nanoseconds, which tx preserves; `-` for `l` |
-| `path`     | Relative to the data root. Last, so it may contain tabs; tx already forbids `\n` and `\r` in paths. |
+| `mtime_ns` | Modification time in nanoseconds, which tx preserves; `-` for `l`                                                            |
+| `path`     | Relative to the data root. Last, so it may contain tabs; tx already forbids `\n` and `\r` in paths.                          |
 
 Generated data uses mode `0644` for files and `0755` for directories.
 Ownership is not recorded, because it legitimately differs between hosts.

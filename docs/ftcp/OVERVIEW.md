@@ -73,16 +73,16 @@ Request size and transfer work size are separate budgets:
 - **Frame bytes** describe transport chunks, normally 4 MiB before compression.
   One request or work batch can span multiple frames.
 
-| Limit | Value | Scope |
-|-------|-------|-------|
-| Command line | 64 KiB | Headers only. |
-| Item line in a body | 8 KiB | One path plus options. |
-| Frame wire payload | socket receive limit clamped to 8–64 MiB | One compressed frame. |
-| Frame logical size | socket receive limit clamped to 8–64 MiB | One decoded frame. |
-| SEND/ACK/CXSUM body | 64 MiB decoded | Whole request, including blank lines. |
-| Response body, client | 1 GiB decoded | Whole manifest or STATUS response. |
-| SYNC prior manifest | 1 GiB decoded by default | `ServerOptions.MaxSyncBodyBytes`. |
-| PROBE payload | 32 MiB | Client-chosen, length-declared. |
+| Limit                 | Value                                    | Scope                                 |
+|-----------------------|------------------------------------------|---------------------------------------|
+| Command line          | 64 KiB                                   | Headers only.                         |
+| Item line in a body   | 8 KiB                                    | One path plus options.                |
+| Frame wire payload    | socket receive limit clamped to 8–64 MiB | One compressed frame.                 |
+| Frame logical size    | socket receive limit clamped to 8–64 MiB | One decoded frame.                    |
+| SEND/ACK/CXSUM body   | 64 MiB decoded                           | Whole request, including blank lines. |
+| Response body, client | 1 GiB decoded                            | Whole manifest or STATUS response.    |
+| SYNC prior manifest   | 1 GiB decoded by default                 | `ServerOptions.MaxSyncBodyBytes`.     |
+| PROBE payload         | 32 MiB                                   | Client-chosen, length-declared.       |
 
 There is no separate item-count limit. The server verifies the complete framed
 body, counts nonblank lines to size record storage, then parses and validates
@@ -250,11 +250,11 @@ line limits bound path tokens independently of filesystem path limits.
 the server flags decide whether it is required and which credentials it
 accepts:
 
-| Server configuration | Plaintext clients | AUTH clients |
-| --- | --- | --- |
-| No flags | Accepted | Age mode with any client key, after proof of its private key |
-| `--require-auth` | Rejected | Age mode with any client key, after proof of its private key |
-| Allowlist entries (`--require-auth-token[-file]`, `--require-client-recipient[-file]`) | Rejected | Token mode with an allowed token, or age mode with an allowed recipient's private key |
+| Server configuration                                                                   | Plaintext clients | AUTH clients                                                                          |
+|----------------------------------------------------------------------------------------|-------------------|---------------------------------------------------------------------------------------|
+| No flags                                                                               | Accepted          | Age mode with any client key, after proof of its private key                          |
+| `--require-auth`                                                                       | Rejected          | Age mode with any client key, after proof of its private key                          |
+| Allowlist entries (`--require-auth-token[-file]`, `--require-client-recipient[-file]`) | Rejected          | Token mode with an allowed token, or age mode with an allowed recipient's private key |
 
 The [FTCP authentication specification](./AUTH.md) defines the protocol. In
 brief:

@@ -6,9 +6,9 @@ concurrency, read path, bandwidth, and page-cache behavior.
 
 ## Goals
 
-| Mode | Goal | Source-side behavior |
-|------|------|----------------------|
-| `fast` | Move data as quickly as the source, receiver, and network can sustain. | Use high probe-derived concurrency, keep TCP streams busy, allow the source page cache to help, prefetch the next frame, and use zero-copy when possible. |
+| Mode     | Goal                                                                   | Source-side behavior                                                                                                                                       |
+|----------|------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `fast`   | Move data as quickly as the source, receiver, and network can sustain. | Use high probe-derived concurrency, keep TCP streams busy, allow the source page cache to help, prefetch the next frame, and use zero-copy when possible.  |
 | `gentle` | Move data while minimizing interference with other work on the source. | Use a smaller CPU budget, apply gentle bandwidth limits, prefer direct I/O to avoid displacing the source page cache, and avoid extra read-ahead pressure. |
 
 Fast mode assumes the transfer is allowed to be the main workload. It is
@@ -149,7 +149,10 @@ sequenceDiagram
 Unchanged files are not re-read from the source. On the server, matching regular
 files are auto-acked after the `SYNC` walk so transfer progress represents the
 delta that remains. Changed or new files then use the same fast `SEND` behavior
-as a full transfer.
+as a full transfer. A regular file is the same when its size, mtime, and
+mode match. A hard link is the same when its mode matches and it names a file
+at the same path, since each manifest numbers its own entries and a scan of
+the destination numbers them differently whenever the trees differ.
 
 Fast sync is the common "finish the copy now" mode after an initial pass: it
 spends source resources only on the current delta, but it spends them

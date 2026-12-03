@@ -296,6 +296,10 @@ func (m *mockDeps) MaybeLogTransferComplete(string) bool {
 }
 func (m *mockDeps) Root() string { return "/" }
 
+func (m *mockDeps) WalkTree(root string, fn func(encoding.WalkResult) error) error {
+	return encoding.WalkManifestEntries(root, fn)
+}
+
 func (m *mockDeps) EnqueueCacheRestoreBatch(txferID string, items []pagecache.TouchEntry) {
 	m.cacheRestoreCh = append(m.cacheRestoreCh, items...)
 	m.cacheRestoreCall++

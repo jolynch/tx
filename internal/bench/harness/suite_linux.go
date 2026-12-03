@@ -43,6 +43,14 @@ func (c suiteCase) worstCase() time.Duration {
 		// Prep, copy, and a reference recheck, each with SIGTERM grace.
 		return 3 * (suiteSSDTimeout + suiteKillGrace)
 	}
+	return c.goTimeout()
+}
+
+// goTimeout bounds one run of a go case.
+func (c suiteCase) goTimeout() time.Duration {
+	if c.timeout > 0 {
+		return c.timeout
+	}
 	return suiteGoTimeout
 }
 
@@ -305,7 +313,7 @@ func (w *suiteWorkspace) runCase(ctx context.Context, c *suiteCase, bench, tx, o
 			_, err := fmt.Fprintf(log, "This commit has no tests in %s.\n", pkg)
 			return suiteMissing, err
 		}
-		ctx, cancel := context.WithTimeout(ctx, suiteGoTimeout)
+		ctx, cancel := context.WithTimeout(ctx, c.goTimeout())
 		defer cancel()
 		if err := w.run(ctx, log, suiteCommand{args: c.Argv, env: c.Env}); err != nil {
 			return "", err

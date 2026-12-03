@@ -257,11 +257,11 @@ return how long the socket was busy and how much of that time the
 receiver's window held it back. Over a span of at least 50 ms, the
 connection names its bottleneck:
 
-| Reading | Class | Policy |
-|---|---|---|
+| Reading                                                           | Class    | Policy                       |
+|-------------------------------------------------------------------|----------|------------------------------|
 | Receive window held back at least half of 30 ms or more busy time | receiver | Drop to none on entering it. |
-| Busy less than half the span | sender | Decide on frame costs. |
-| Otherwise | network | Decide on frame costs. |
+| Busy less than half the span                                      | sender   | Decide on frame costs.       |
+| Otherwise                                                         | network  | Decide on frame costs.       |
 
 The rows apply in order, and the thresholds span three jiffies of the kernel's
 slowest clock. A slow receiver disk writes the same logical bytes under any

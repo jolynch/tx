@@ -16,12 +16,12 @@ The events come from the forked tx processes themselves, through tx's
 
 ## Files
 
-| Flag | Writes |
-|------|--------|
-| `send-tree --trace PATH` | Each run's `tx send tree` process writes its events with `-f events`. Each process's complete event file, including connection events that carry no tid, becomes `BENCH_DIR/runs/server-<tid>.trace.jsonl` for that run's data transfer, which `recv-copy` can fetch. All of them, plus `tx-bench`'s `prep_*` events, are also appended to `PATH`. |
-| `recv-copy --trace PATH` | Each run's `tx recv copy -f events` output, appended to `PATH` with its `run` label. The fetched sender files, converted to the same format, go to `PATH` with `.server` inserted before the extension. |
-| `send-tree --go-trace PATH` | `tx send tree --trace` per server process: `PATH` with `.<k>` inserted, where `k` is the process number recorded in `server-<tid>.json` |
-| `recv-copy --go-trace PATH` | `tx recv copy --trace` per run: `PATH` with `.<run>` inserted (`trace.w1.out`, `trace.1.out`, …) |
+| Flag                        | Writes                                                                                                                                                                                                                                                                                                                                             |
+|-----------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `send-tree --trace PATH`    | Each run's `tx send tree` process writes its events with `-f events`. Each process's complete event file, including connection events that carry no tid, becomes `BENCH_DIR/runs/server-<tid>.trace.jsonl` for that run's data transfer, which `recv-copy` can fetch. All of them, plus `tx-bench`'s `prep_*` events, are also appended to `PATH`. |
+| `recv-copy --trace PATH`    | Each run's `tx recv copy -f events` output, appended to `PATH` with its `run` label. The fetched sender files, converted to the same format, go to `PATH` with `.server` inserted before the extension.                                                                                                                                            |
+| `send-tree --go-trace PATH` | `tx send tree --trace` per server process: `PATH` with `.<k>` inserted, where `k` is the process number recorded in `server-<tid>.json`                                                                                                                                                                                                            |
+| `recv-copy --go-trace PATH` | `tx recv copy --trace` per run: `PATH` with `.<run>` inserted (`trace.w1.out`, `trace.1.out`, …)                                                                                                                                                                                                                                                   |
 
 Because every run has its own server process, the sender's events for a run
 are simply that process's events, and no splitting by tid is needed.
@@ -34,13 +34,13 @@ anything else gives space-separated text. When `send-tree` runs without `--trace
 
 Every record carries these fields:
 
-| Field  | Meaning |
-|--------|---------|
+| Field  | Meaning                                                                                                                                                           |
+|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `t`    | Emitting host's wall clock, unix nanoseconds, when the event happened; an event with a `dur` is stamped at its end. Durations are taken from the monotonic clock. |
-| `side` | `c` (client) or `s` (sender) |
-| `run`  | Client run label (`w1`, `1`, …), added by `tx-bench`; `-` on the sender |
-| `tid`  | Transfer ID; `-` before `TXFER` returns |
-| `ev`   | Event name (below) |
+| `side` | `c` (client) or `s` (sender)                                                                                                                                      |
+| `run`  | Client run label (`w1`, `1`, …), added by `tx-bench`; `-` on the sender                                                                                           |
+| `tid`  | Transfer ID; `-` before `TXFER` returns                                                                                                                           |
+| `ev`   | Event name (below)                                                                                                                                                |
 
 Event-specific fields follow. In JSON lines they are object keys. In text,
 each line is:
@@ -58,46 +58,46 @@ t side run tid ev file off len dur k=v...
 
 ## Client Events
 
-| Event                        | Fields |
-|------------------------------|--------|
-| `run_start` / `run_end`      | `dst`, `command`; end: `status`, `bytes`, `files`, `err`, `exit_code` |
-| `probe`                      | `dur`, `rtt`, `keepalive_ms`, advertised limits (`target_request_bytes`, `max_request_bytes`, `max_sync_request_bytes`), `concurrency`, `link_mbps` |
-| `manifest_start` / `manifest_end` | start: `path`; end: `files`, `bytes`, `dur`, `err` |
-| `conn_dial`                  | `conn`, `dur`, `sync` (true when dialed because a pool had no idle connection) |
-| `conn_reuse` / `conn_close`  | `conn`; close: `reason` (`released`, `dead`, `heartbeat_fail`, `idle_full`, `idle`, `stopped`) |
-| `heartbeat` / `heartbeat_fail` | `conn`, `rtt` / `err` |
-| `req_start` / `req_end`      | `verb` (SEND, ACK, CXSUM), `conn`, `items`, `body_bytes`; end: `dur`, `err` |
-| `file_start` / `file_done`   | `file`, `path`, `len`, `off` (resume offset); done: `dur` |
-| `window`                     | `file`, `off`, `len`, `wire`, `codec`, `conn`, `server_ts_ms`, `first_byte` (ns the client waited for the window's header after `req_start` or the previous window of the request), `dur` (header arrival to last byte written, so `t - dur` is the arrival), `write_dur` (0 for split windows of large files, whose writes the caller does) |
-| `fsync`                      | `file`, `dur` |
-| `verify_hash`                | `items`, `bytes`, `dur`: successful local data-verification hashing, excluding remote waits |
-| `ack`                        | `files`, `bytes`, `dur`, `attempt`, `ok` |
-| `retry`                      | `verb`, `attempt`, `err` |
-| `error`                      | `verb`, `file`, `files`, `err` |
-| `rss`                        | Emitted by `tx-bench` from `/proc/<tx pid>/status`. `bytes`; sampled every `--trace-rss-interval` (default 100ms) |
-| `verify_start` / `verify_end`| end: `files`, `bytes`, `dur`, `mismatches` |
-| `verify_fail`                | `path`, `field`, `expected`, `got` |
+| Event                             | Fields                                                                                                                                                                                                                                                                                                                                       |
+|-----------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `run_start` / `run_end`           | `dst`, `command`; end: `status`, `bytes`, `files`, `err`, `exit_code`                                                                                                                                                                                                                                                                        |
+| `probe`                           | `dur`, `rtt`, `keepalive_ms`, advertised limits (`target_request_bytes`, `max_request_bytes`, `max_sync_request_bytes`), `concurrency`, `link_mbps`                                                                                                                                                                                          |
+| `manifest_start` / `manifest_end` | start: `path`; end: `files`, `bytes`, `dur`, `err`                                                                                                                                                                                                                                                                                           |
+| `conn_dial`                       | `conn`, `dur`, `sync` (true when dialed because a pool had no idle connection)                                                                                                                                                                                                                                                               |
+| `conn_reuse` / `conn_close`       | `conn`; close: `reason` (`released`, `dead`, `heartbeat_fail`, `idle_full`, `idle`, `stopped`)                                                                                                                                                                                                                                               |
+| `heartbeat` / `heartbeat_fail`    | `conn`, `rtt` / `err`                                                                                                                                                                                                                                                                                                                        |
+| `req_start` / `req_end`           | `verb` (SEND, ACK, CXSUM), `conn`, `items`, `body_bytes`; end: `dur`, `err`                                                                                                                                                                                                                                                                  |
+| `file_start` / `file_done`        | `file`, `path`, `len`, `off` (resume offset); done: `dur`                                                                                                                                                                                                                                                                                    |
+| `window`                          | `file`, `off`, `len`, `wire`, `codec`, `conn`, `server_ts_ms`, `first_byte` (ns the client waited for the window's header after `req_start` or the previous window of the request), `dur` (header arrival to last byte written, so `t - dur` is the arrival), `write_dur` (0 for split windows of large files, whose writes the caller does) |
+| `fsync`                           | `file`, `dur`                                                                                                                                                                                                                                                                                                                                |
+| `verify_hash`                     | `items`, `bytes`, `dur`: successful local data-verification hashing, excluding remote waits                                                                                                                                                                                                                                                  |
+| `ack`                             | `files`, `bytes`, `dur`, `attempt`, `ok`                                                                                                                                                                                                                                                                                                     |
+| `retry`                           | `verb`, `attempt`, `err`                                                                                                                                                                                                                                                                                                                     |
+| `error`                           | `verb`, `file`, `files`, `err`                                                                                                                                                                                                                                                                                                               |
+| `rss`                             | Emitted by `tx-bench` from `/proc/<tx pid>/status`. `bytes`; sampled every `--trace-rss-interval` (default 100ms)                                                                                                                                                                                                                            |
+| `verify_start` / `verify_end`     | end: `files`, `bytes`, `dur`, `mismatches`                                                                                                                                                                                                                                                                                                   |
+| `verify_fail`                     | `path`, `field`, `expected`, `got`                                                                                                                                                                                                                                                                                                           |
 
 Both sides also emit:
 
-| Event      | Fields |
-|------------|--------|
-| `dropped`  | `n`: records lost because the `events` target stayed unwritable until its buffer filled |
+| Event     | Fields                                                                                  |
+|-----------|-----------------------------------------------------------------------------------------|
+| `dropped` | `n`: records lost because the `events` target stayed unwritable until its buffer filled |
 
 ## Sender Events
 
-| Event                        | Fields |
-|------------------------------|--------|
-| `prep_start` / `prep_end`    | Emitted by `tx-bench`, not tx. `seq`, `kind`, `warm`, `skew`; end: `kind`, `evicted`, `warmed`, `hot_pct`, `dur` |
-| `accept` / `conn_close`      | `conn`, `remote`; close: `reason` |
-| `cmd_start` / `cmd_end`      | `verb`, `conn`; end: `req_bytes` and `resp_bytes` (from the kernel's TCP counters, so they include zero-copy payloads), `dur`, `err` |
-| `heartbeat`                  | `conn` (a keep-alive PROBE) |
-| `file_open`                  | `conn`, `file`, `path`, `len`, `dur` |
-| `window`                     | `conn`, `file`, `off`, `len`, `wire`, `codec`, `send_path` (`sendfile` or `buffered`), `read_dur`, `comp_dur`, `write_dur`, `enc_conc` (encoder goroutines; 0 when uncompressed) |
-| `file_done`                  | `conn`, `file`, `dur` (first window start to last window end) |
-| `ack`                        | `conn`, `files`, `bytes` |
-| `transfer_start` / `transfer_done` | `path`; done: `files`, `bytes`, `dur`, and `rates` when an adaptive window reached the compression policy (as in `--stats`) |
-| `rss`                        | `bytes`, sampled as on the client |
+| Event                              | Fields                                                                                                                                                                           |
+|------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `prep_start` / `prep_end`          | Emitted by `tx-bench`, not tx. `seq`, `kind`, `warm`, `skew`; end: `kind`, `evicted`, `warmed`, `hot_pct`, `dur`                                                                 |
+| `accept` / `conn_close`            | `conn`, `remote`; close: `reason`                                                                                                                                                |
+| `cmd_start` / `cmd_end`            | `verb`, `conn`; end: `req_bytes` and `resp_bytes` (from the kernel's TCP counters, so they include zero-copy payloads), `dur`, `err`                                             |
+| `heartbeat`                        | `conn` (a keep-alive PROBE)                                                                                                                                                      |
+| `file_open`                        | `conn`, `file`, `path`, `len`, `dur`                                                                                                                                             |
+| `window`                           | `conn`, `file`, `off`, `len`, `wire`, `codec`, `send_path` (`sendfile` or `buffered`), `read_dur`, `comp_dur`, `write_dur`, `enc_conc` (encoder goroutines; 0 when uncompressed) |
+| `file_done`                        | `conn`, `file`, `dur` (first window start to last window end)                                                                                                                    |
+| `ack`                              | `conn`, `files`, `bytes`                                                                                                                                                         |
+| `transfer_start` / `transfer_done` | `path`; done: `files`, `bytes`, `dur`, and `rates` when an adaptive window reached the compression policy (as in `--stats`)                                                      |
+| `rss`                              | `bytes`, sampled as on the client                                                                                                                                                |
 
 The `file` field holds manifest file IDs, which match across sides within a
 `tid`.

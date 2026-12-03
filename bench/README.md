@@ -96,12 +96,12 @@ cannot evict cached pages, and an output directory inside the data root. On
 a checkout on one of those filesystems, set `BENCH_SUITE_DATA_ROOT` for
 smoke runs too.
 
-| Workload | Full dataset per copy |
-|----------|-----------------------|
-| `ssd-small` | 2 GiB of random data in 16 KiB files |
-| `ssd-large` | 40 GiB of random data in 2 GiB files |
-| `ssd-mixed` | 32 GiB split equally by bytes between random files and compressible Silesia files |
-| `ssd-compressible` | 12 GiB of Silesia data, sender capped at 50 MiB/s |
+| Workload           | Full dataset per copy                                                             |
+|--------------------|-----------------------------------------------------------------------------------|
+| `ssd-small`        | 2 GiB of random data in 16 KiB files                                              |
+| `ssd-large`        | 40 GiB of random data in 2 GiB files                                              |
+| `ssd-mixed`        | 32 GiB split equally by bytes between random files and compressible Silesia files |
+| `ssd-compressible` | 12 GiB of Silesia data, sender capped at 50 MiB/s                                 |
 
 The full Silesia recipes draw file sizes from 128 MiB to 1 GiB. The mixed
 recipe splits its random bytes between small files of 4 KiB to 256 KiB

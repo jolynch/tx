@@ -432,11 +432,11 @@ Every server accepts encrypted (`AUTH`) clients; the server flags decide
 whether authentication is required and which credentials it accepts. See the
 [FTCP authentication specification](../ftcp/AUTH.md) for the wire format.
 
-| Server | Plaintext clients | Encrypted clients |
-| --- | --- | --- |
-| No flags | Accepted | Any client key, after proof of its private key |
-| `--require-auth` | Rejected | Any client key, after proof of its private key |
-| Allowlist entries (`--require-auth-token[-file]`, `--require-client-recipient[-file]`) | Rejected | An allowed token, or the private key for an allowed client recipient |
+| Server                                                                                 | Plaintext clients | Encrypted clients                                                    |
+|----------------------------------------------------------------------------------------|-------------------|----------------------------------------------------------------------|
+| No flags                                                                               | Accepted          | Any client key, after proof of its private key                       |
+| `--require-auth`                                                                       | Rejected          | Any client key, after proof of its private key                       |
+| Allowlist entries (`--require-auth-token[-file]`, `--require-client-recipient[-file]`) | Rejected          | An allowed token, or the private key for an allowed client recipient |
 
 The server allowlist has two typed lists, and any entry implies
 `--require-auth`:
@@ -618,11 +618,11 @@ about a run, and costs nothing when absent.
 **`tx send tree`** truncates `PATH` at startup and appends one JSON object per
 line:
 
-| `rec` | When | Fields |
-|-------|------|--------|
-| `start` | A TXFER or SYNC creates a transfer | `tid`, `path` (the requested path, including a single file's name), `t` |
-| `end` | The transfer completes, or at exit for one that never did | `tid`, `path`, `complete`, `files`, `bytes`, `logical_bytes` and `wire_bytes` of the windows sent, `windows` per codec, `send_path` (`sendfile` or `buffered`) per window, `dur_ns`, and, for a completed transfer, `rates` when an adaptive window reached the compression policy (see below) |
-| `process` | At exit | `conns_accepted`, `peak_conns`, `heartbeats` (keep-alive PROBEs), `transfers`, `exit` (`sigterm`, `sigint`, or `exit-after`) |
+| `rec`     | When                                                      | Fields                                                                                                                                                                                                                                                                                         |
+|-----------|-----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `start`   | A TXFER or SYNC creates a transfer                        | `tid`, `path` (the requested path, including a single file's name), `t`                                                                                                                                                                                                                        |
+| `end`     | The transfer completes, or at exit for one that never did | `tid`, `path`, `complete`, `files`, `bytes`, `logical_bytes` and `wire_bytes` of the windows sent, `windows` per codec, `send_path` (`sendfile` or `buffered`) per window, `dur_ns`, and, for a completed transfer, `rates` when an adaptive window reached the compression policy (see below) |
+| `process` | At exit                                                   | `conns_accepted`, `peak_conns`, `heartbeats` (keep-alive PROBEs), `transfers`, `exit` (`sigterm`, `sigint`, or `exit-after`)                                                                                                                                                                   |
 
 `rates` totals the adaptive windows whose frames reached the compression
 policy: `files` (counted on their window at offset 0), `windows`, `sampled`
