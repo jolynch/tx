@@ -266,6 +266,14 @@ func (ps *txState) ensureStagingDir() error { return os.MkdirAll(ps.StagingDir, 
 // currently on disk, using meta for header fields (Root, Mode, etc.).
 // If targetDir does not exist the returned manifest has no entries.
 func scanLocalDir(targetDir string, meta *tx.Manifest) (*tx.Manifest, error) {
+	return scanLocalDirWith(nil, targetDir, meta)
+}
+
+// scanLocalDirWith is scanLocalDir through walk; nil walks the filesystem.
+func scanLocalDirWith(walk encoding.Walker, targetDir string, meta *tx.Manifest) (*tx.Manifest, error) {
+	if walk == nil {
+		walk = encoding.WalkManifestEntries
+	}
 	out := &tx.Manifest{
 		TransferID:  meta.TransferID,
 		Root:        meta.Root,
@@ -276,7 +284,7 @@ func scanLocalDir(targetDir string, meta *tx.Manifest) (*tx.Manifest, error) {
 	if _, err := os.Stat(targetDir); os.IsNotExist(err) {
 		return out, nil
 	}
-	err := encoding.WalkManifestEntries(targetDir, func(result encoding.WalkResult) error {
+	err := walk(targetDir, func(result encoding.WalkResult) error {
 		entry := result.Entry
 		out.Entries = append(out.Entries, tx.ManifestEntry{
 			Type:       entry.Type,
@@ -544,6 +552,7 @@ func compareManifestEntries(localManifest *tx.Manifest, serverManifest *tx.Manif
 	for _, entry := range localManifest.Entries {
 		localByPath[entry.Path] = entry
 	}
+	match := newEntryMatcher(localManifest.Entries, serverManifest.Entries)
 	serverByPath := make(map[string]tx.ManifestEntry, len(serverManifest.Entries))
 	for _, entry := range serverManifest.Entries {
 		serverByPath[entry.Path] = entry
@@ -553,7 +562,7 @@ func compareManifestEntries(localManifest *tx.Manifest, serverManifest *tx.Manif
 			delta.newBytes += entry.Size
 			continue
 		}
-		if manifestEntryMatches(local, entry) {
+		if match.matches(local, entry) {
 			delta.unchangedFiles = append(delta.unchangedFiles, entry)
 			continue
 		}
@@ -569,7 +578,41 @@ func compareManifestEntries(localManifest *tx.Manifest, serverManifest *tx.Manif
 	return delta
 }
 
-func manifestEntryMatches(local tx.ManifestEntry, remote tx.ManifestEntry) bool {
+// entryMatcher reports whether a local entry already matches the remote
+// entry at its path. Each manifest numbers its own entries, so a hard link
+// matches when both name a target at the same path, whatever its ID.
+type entryMatcher struct {
+	localTargets, remoteTargets map[uint64]string
+}
+
+func newEntryMatcher(local, remote []tx.ManifestEntry) entryMatcher {
+	return entryMatcher{localTargets: hardLinkTargets(local), remoteTargets: hardLinkTargets(remote)}
+}
+
+// hardLinkTargets maps the file IDs that entries' hard links name to their
+// paths. It is nil when there are no hard links.
+func hardLinkTargets(entries []tx.ManifestEntry) map[uint64]string {
+	var targets map[uint64]string
+	for _, e := range entries {
+		if e.Type == encoding.EntryTypeHard && e.LinkTarget >= 0 {
+			if targets == nil {
+				targets = make(map[uint64]string)
+			}
+			targets[uint64(e.LinkTarget)] = ""
+		}
+	}
+	if targets == nil {
+		return nil
+	}
+	for _, e := range entries {
+		if _, ok := targets[e.ID]; ok {
+			targets[e.ID] = e.Path
+		}
+	}
+	return targets
+}
+
+func (m entryMatcher) matches(local tx.ManifestEntry, remote tx.ManifestEntry) bool {
 	localType := local.Type
 	if localType == 0 {
 		localType = encoding.EntryTypeFile
@@ -584,7 +627,11 @@ func manifestEntryMatches(local tx.ManifestEntry, remote tx.ManifestEntry) bool 
 
 	switch remoteType {
 	case encoding.EntryTypeHard:
-		return local.Mode == remote.Mode && local.LinkTarget == remote.LinkTarget
+		if local.Mode != remote.Mode || local.LinkTarget < 0 || remote.LinkTarget < 0 {
+			return false
+		}
+		localTarget := m.localTargets[uint64(local.LinkTarget)]
+		return localTarget != "" && localTarget == m.remoteTargets[uint64(remote.LinkTarget)]
 	case encoding.EntryTypeSymlink:
 		return local.Mode == remote.Mode && local.LinkPath == remote.LinkPath
 	default:

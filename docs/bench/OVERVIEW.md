@@ -244,12 +244,12 @@ then its `cache` step once per prep request.
 Prep is a sequence of independent steps. Each one runs only when you pass
 its options; otherwise it is off:
 
-| Step       | Turned on by                                              | Does |
-|------------|-----------------------------------------------------------|------|
+| Step       | Turned on by                                                       | Does                                                                                                                                                                                                                                                                         |
+|------------|--------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `generate` | any shape flag: `--size`, `--fill`, `--profile`, `--mix`, `--seed` | Create the dataset, or reuse it when `bench.json` matches the requested shape ([Generation](./DATASET.md#generation), [Reuse](./DATASET.md#reuse)). Shape flags left out take their defaults (`10GiB`, `mixed`, seed `1`). A mismatch is an error unless `--regen` is given. |
-| `import`   | `--in DIR`                                                | Use your own tree, read-only and in place: hash it into `files.tsv` (only changed files on re-import) ([User-Supplied Data](./DATASET.md#user-supplied-data)). |
-| `check`    | `--check`                                                 | Rehash every file and compare the result to its `files.tsv` hash. |
-| `cache`    | `--cache-warm`                                            | Evict every dataset page, then read the selected warm set back in ([Cache State](#cache-state)). |
+| `import`   | `--in DIR`                                                         | Use your own tree, read-only and in place: hash it into `files.tsv` (only changed files on re-import) ([User-Supplied Data](./DATASET.md#user-supplied-data)).                                                                                                               |
+| `check`    | `--check`                                                          | Rehash every file and compare the result to its `files.tsv` hash.                                                                                                                                                                                                            |
+| `cache`    | `--cache-warm`                                                     | Evict every dataset page, then read the selected warm set back in ([Cache State](#cache-state)).                                                                                                                                                                             |
 
 Rules:
 
@@ -283,16 +283,16 @@ Standalone `prep` exits after its steps. It prints the dataset table, the
 fingerprint, the measured `hot_pct`, and the `send-tree` command that serves the
 result. Typical uses:
 
-| Goal                                         | Command |
-|----------------------------------------------|---------|
-| Generate ahead of time, leave cache alone    | `tx-bench prep --size 1TiB` |
-| Benchmark your own tree, cold every run      | `tx-bench remote send-tree --in /srv/photos --cache-warm 0%` |
-| Make the cache cold without touching data    | `tx-bench prep --cache-warm 0%` |
-| Warm 30% in contiguous runs, no generation   | `tx-bench prep --cache-warm 30% --cache-warm-skew 8` |
-| Warm 30% of RAM's worth of the dataset       | `tx-bench prep --cache-warm 30%mem` |
-| Audit an existing dataset                    | `tx-bench prep --check` |
-| Generate, then serve                         | `tx-bench remote send-tree --size 10GiB` |
-| Serve an existing dataset exactly as it is   | `tx-bench remote send-tree` |
+| Goal                                       | Command                                                      |
+|--------------------------------------------|--------------------------------------------------------------|
+| Generate ahead of time, leave cache alone  | `tx-bench prep --size 1TiB`                                  |
+| Benchmark your own tree, cold every run    | `tx-bench remote send-tree --in /srv/photos --cache-warm 0%` |
+| Make the cache cold without touching data  | `tx-bench prep --cache-warm 0%`                              |
+| Warm 30% in contiguous runs, no generation | `tx-bench prep --cache-warm 30% --cache-warm-skew 8`         |
+| Warm 30% of RAM's worth of the dataset     | `tx-bench prep --cache-warm 30%mem`                          |
+| Audit an existing dataset                  | `tx-bench prep --check`                                      |
+| Generate, then serve                       | `tx-bench remote send-tree --size 10GiB`                     |
+| Serve an existing dataset exactly as it is | `tx-bench remote send-tree`                                  |
 
 ### Receiver
 
@@ -371,11 +371,11 @@ resident portion sits.
 
 A percentage, of either the dataset or memory:
 
-| Value              | Warm set |
-|--------------------|----------|
-| unset (default)    | Cache untouched; residency is still measured |
-| `N%`               | N percent of the dataset's bytes, `0%`–`100%`. `0%` is cold; `100%` is fully hot. |
-| `N%mem`            | N percent of MemTotal, taken from the dataset. `30%mem` on a 64 GiB host warms 19.2 GiB of the dataset. |
+| Value           | Warm set                                                                                                |
+|-----------------|---------------------------------------------------------------------------------------------------------|
+| unset (default) | Cache untouched; residency is still measured                                                            |
+| `N%`            | N percent of the dataset's bytes, `0%`–`100%`. `0%` is cold; `100%` is fully hot.                       |
+| `N%mem`         | N percent of MemTotal, taken from the dataset. `30%mem` on a 64 GiB host warms 19.2 GiB of the dataset. |
 
 Bare numbers and byte sizes are rejected, so `30` is never ambiguous.
 
@@ -446,16 +446,16 @@ Per run, then aggregated over measured runs. The report shows min, p50, and
 max. `--metrics` additionally carries mean and stddev, plus every per-run row.
 `tx-bench report METRICS` re-renders the same report offline from that file.
 
-| Area       | Metrics                                                                                 | Source |
-|------------|-----------------------------------------------------------------------------------------|--------|
-| Time       | wall; phases: probe, manifest, data, finalize; verify (separate)                        | `tx recv copy --stats`; verify timed by tx-bench |
-| Throughput | logical bytes/s, files/s, wire bytes, compression ratio, windows per codec              | `tx recv copy --stats` |
-| Client     | peak RSS, user/sys CPU (core-s per GiB), major/minor faults, block I/O, context switches | `wait4` rusage of `tx recv copy` |
+| Area       | Metrics                                                                                   | Source                                                                             |
+|------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|
+| Time       | wall; phases: probe, manifest, data, finalize; verify (separate)                          | `tx recv copy --stats`; verify timed by tx-bench                                   |
+| Throughput | logical bytes/s, files/s, wire bytes, compression ratio, windows per codec                | `tx recv copy --stats`                                                             |
+| Client     | peak RSS, user/sys CPU (core-s per GiB), major/minor faults, block I/O, context switches  | `wait4` rusage of `tx recv copy`                                                   |
 | Sender     | the same rusage, plus conns accepted, peak concurrent conns, sendfile vs buffered windows | `wait4` of that run's `tx send tree` + its `--stats`, via `runs/server-<tid>.json` |
-| Cache      | warm spec, skew, measured `hot_pct`, `meta_cold`, prep duration                          | `runs/prep.json` |
-| Conns      | dials, sync fallbacks, reuses, heartbeats, heartbeat failures                           | `tx recv copy --stats` |
-| Errors     | request errors, ACK retries, failed runs                                                | `tx recv copy --stats` + exit status |
-| Verify     | entries and bytes checked, mismatches                                                   | oracle |
+| Cache      | warm spec, skew, measured `hot_pct`, `meta_cold`, prep duration                           | `runs/prep.json`                                                                   |
+| Conns      | dials, sync fallbacks, reuses, heartbeats, heartbeat failures                             | `tx recv copy --stats`                                                             |
+| Errors     | request errors, ACK retries, failed runs                                                  | `tx recv copy --stats` + exit status                                               |
+| Verify     | entries and bytes checked, mismatches                                                     | oracle                                                                             |
 
 Sender rusage covers the whole run's server process. That includes Go
 runtime startup and the few small coordination fetches listed under
@@ -571,18 +571,18 @@ also counts filling the encoder pools.
 
 ## Failure Semantics
 
-| Condition                                                                 | Behavior |
-|---------------------------------------------------------------------------|----------|
-| Content hash, type, mode, size, mtime, link target, or hardlink group ≠ `files.tsv`; missing or extra entry | **Corruption.** Stop immediately; report up to 20 offending paths; keep `DST` for inspection; exit 3 |
-| Mismatch on a path the sender's prep reported as changed in an `--in` source | **Source changed.** Fail that run (not corruption), name the paths, continue |
-| `files.tsv` fingerprint ≠ `--expect`                                      | Abort before the first run; exit 2 |
-| tx exits non-zero before reporting a tid (bad pass-through flag, unreachable host, auth failure), on the first run or before `send-tree` listens | Stop with tx's stderr; exit 2 |
-| `tx recv copy` fails after it started transferring                        | Mark the run failed, keep its stderr in the metrics, exclude it from stats, continue (`--fail-fast` stops); exit 1 at the end |
-| Prep not acknowledged within `--server-wait`                              | Mark the run failed (unknown cache state) and continue |
-| `runs/server-<tid>.json` not available within `--server-wait`             | Warn; sender columns show `-` for that run; does not change the exit code |
-| `tx send tree` exits while serving                                        | `send-tree` exits non-zero with the tail of its log |
-| Cleaning `DST` fails (removal or `syncfs`)                                | Stop before the next run, without the final flush, so the last run has no sender metrics; exit 1 |
-| All runs succeeded and verified                                           | Exit 0 |
+| Condition                                                                                                                                        | Behavior                                                                                                                      |
+|--------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
+| Content hash, type, mode, size, mtime, link target, or hardlink group ≠ `files.tsv`; missing or extra entry                                      | **Corruption.** Stop immediately; report up to 20 offending paths; keep `DST` for inspection; exit 3                          |
+| Mismatch on a path the sender's prep reported as changed in an `--in` source                                                                     | **Source changed.** Fail that run (not corruption), name the paths, continue                                                  |
+| `files.tsv` fingerprint ≠ `--expect`                                                                                                             | Abort before the first run; exit 2                                                                                            |
+| tx exits non-zero before reporting a tid (bad pass-through flag, unreachable host, auth failure), on the first run or before `send-tree` listens | Stop with tx's stderr; exit 2                                                                                                 |
+| `tx recv copy` fails after it started transferring                                                                                               | Mark the run failed, keep its stderr in the metrics, exclude it from stats, continue (`--fail-fast` stops); exit 1 at the end |
+| Prep not acknowledged within `--server-wait`                                                                                                     | Mark the run failed (unknown cache state) and continue                                                                        |
+| `runs/server-<tid>.json` not available within `--server-wait`                                                                                    | Warn; sender columns show `-` for that run; does not change the exit code                                                     |
+| `tx send tree` exits while serving                                                                                                               | `send-tree` exits non-zero with the tail of its log                                                                           |
+| Cleaning `DST` fails (removal or `syncfs`)                                                                                                       | Stop before the next run, without the final flush, so the last run has no sender metrics; exit 1                              |
+| All runs succeeded and verified                                                                                                                  | Exit 0                                                                                                                        |
 
 ## Changes to tx
 
@@ -592,13 +592,13 @@ These are user-facing tx features, useful outside `tx-bench`. They are
 documented in the [CLI reference](../pub/CLI.md), and none of
 them changes behavior when its flag is absent.
 
-| Flag | On | Writes |
-|------|----|--------|
-| `--stats PATH` | `tx send tree` | JSON lines. Per transfer, a `start` record (tid, full requested path including a single file's name, time) and an `end` record (tid, files, bytes, wire bytes, windows per codec and send path, time). At exit, a `process` record (conns accepted, peak concurrent conns, heartbeats). |
-| `--stats PATH` | `tx recv copy`, `tx recv get` | One JSON object at exit: tid, status and error, phase timings, bytes, wire bytes, windows per codec, dials, sync fallbacks, reuses, heartbeats and failures, ACK retries, request errors |
-| `-f events` | `tx send tree`, `tx recv copy`, `tx recv get` | A new `--progress-format` value: the event timeline in [Trace](./TRACE.md) as JSON lines, written to the matching `-p/--progress-path` target |
-| SIGTERM | `tx send tree` | A clean shutdown that writes the final `--stats` and progress records before exiting |
-| `--exit-with none\|stdin` | `tx send tree` | Default `none`: no change. `stdin`: the same clean shutdown when stdin (which must be a pipe or socket) closes, so whoever holds the pipe ties tx's lifetime to its own. A mode, not a boolean, so ties to a pid or descriptor can follow |
+| Flag                      | On                                            | Writes                                                                                                                                                                                                                                                                                  |
+|---------------------------|-----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--stats PATH`            | `tx send tree`                                | JSON lines. Per transfer, a `start` record (tid, full requested path including a single file's name, time) and an `end` record (tid, files, bytes, wire bytes, windows per codec and send path, time). At exit, a `process` record (conns accepted, peak concurrent conns, heartbeats). |
+| `--stats PATH`            | `tx recv copy`, `tx recv get`                 | One JSON object at exit: tid, status and error, phase timings, bytes, wire bytes, windows per codec, dials, sync fallbacks, reuses, heartbeats and failures, ACK retries, request errors                                                                                                |
+| `-f events`               | `tx send tree`, `tx recv copy`, `tx recv get` | A new `--progress-format` value: the event timeline in [Trace](./TRACE.md) as JSON lines, written to the matching `-p/--progress-path` target                                                                                                                                           |
+| SIGTERM                   | `tx send tree`                                | A clean shutdown that writes the final `--stats` and progress records before exiting                                                                                                                                                                                                    |
+| `--exit-with none\|stdin` | `tx send tree`                                | Default `none`: no change. `stdin`: the same clean shutdown when stdin (which must be a pipe or socket) closes, so whoever holds the pipe ties tx's lifetime to its own. A mode, not a boolean, so ties to a pid or descriptor can follow                                               |
 
 **The `events` progress format.** It uses the existing progress targets:
 files, FIFOs, and `-` for stdout, mixed freely with `json` and `int` targets
@@ -716,3 +716,43 @@ TX_VERIFY_CONCURRENCY=2 taskset -c 0-7 /tmp/verify.test \
 
 Benchmark runs saturate the machine and require authorization under AGENTS.md.
 See the [verification results](./VERIFY.md) for the measured comparison.
+
+## Sync microbenchmark
+
+`BenchmarkSyncInMemory` in `internal/cmd/filexfercli` runs `runSync`, as the
+end of a copy or a copy into an existing destination does, against a
+loopback FTCP server. Neither side walks a filesystem: the server's walk
+(`ftcp.WithWalker`) and the client's walk of its destination read a
+generated tree, so the run measures the sync itself: walks, manifest
+encoding and parsing, the server's index of the old manifest, and the delta.
+
+The tree is nested and seeded: about 32 files per directory on average, a
+few directories 100 times wider, chains of 8 to 20 extra levels, file sizes up
+to 16 KiB, and 1% symlinks and 0.5% hard links. Its entries come in the
+order `encoding.WalkManifestEntries` yields a real tree, which
+`TestSyncTreeWalksLikeFilesystem` checks on disk.
+
+| Case        | Destination                                                                                                                            |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `converged` | Matches the source, as at the end of a copy                                                                                            |
+| `delta`     | 0.5% of files stale, 0.5% missing, and 0.5% extra; the changed files are real files under the source root, fetched with `--skip-write` |
+| `small`     | Matches, at 4Ki files                                                                                                                  |
+
+Each case runs at three `drive=` settings. `warm` walks without waiting.
+`gp3` and `i4i` sleep a read latency drawn from the `faults` drive presets
+(the same beta fits as the verification microbenchmark) once per directory
+and once per 16 entries, one 4 KiB block of 256-byte ext4 inodes. The waits
+are sleeps, not CPU, so two walks could overlap as they would on two hosts.
+At 512Ki files a gp3 walk waits about 50 s.
+
+Metrics, per sync:
+
+- `ns/op`: the sync's wall time.
+- `client-walk-ns/op` and `server-walk-ns/op`: each side's walk.
+- `excess-ns/op`: wall time beyond the longer walk, which a sync that
+  overlapped all its other work with the walks would bring near zero.
+- `peak-heap-B`: the largest live heap sampled, both sides together.
+
+`TX_BENCH_SYNC_FILES=N` sets the converged and delta tree size (default
+64Ki). The published suite's `sync` case uses 4Ki files in `smoke` and 512Ki
+in `full`, where it runs for about 13 minutes.

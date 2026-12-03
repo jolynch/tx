@@ -27,17 +27,17 @@ read or write.
 
 ## Where the shims sit
 
-| IO          | Shim                                | Sites                                                        |
-| ----------- | ----------------------------------- | ------------------------------------------------------------ |
-| Connections | `WrapConn` returns a `*faults.Conn` | every client dial (`dialTCP`), every server accept (`Serve`) |
-| Dial        | `DialErr` gate                      | every client dial, before connecting                         |
-| Accept      | `AcceptErr` and `Busy` gates        | every server accept; busy only where auth is required        |
-| Requests    | `DelayRequest`, `DupRequest`        | every client request; every ACK                              |
-| Responses   | `LoseResponse` gate                 | every server command                                         |
-| File opens  | `OpenErr` gate                      | SEND and CXSUM, before `Deps.OpenFileRef`; client pre-create |
-| File reads  | `WrapReaderAt`                      | SEND buffered frames, CXSUM, client `--verify`               |
-| File writes | `WrapWriter`                        | client download outputs (`openDownloadOutput`)               |
-| Syscalls    | `internal/sysio`, `Sys`, and syscall wrappers | see below                                           |
+| IO          | Shim                                          | Sites                                                        |
+|-------------|-----------------------------------------------|--------------------------------------------------------------|
+| Connections | `WrapConn` returns a `*faults.Conn`           | every client dial (`dialTCP`), every server accept (`Serve`) |
+| Dial        | `DialErr` gate                                | every client dial, before connecting                         |
+| Accept      | `AcceptErr` and `Busy` gates                  | every server accept; busy only where auth is required        |
+| Requests    | `DelayRequest`, `DupRequest`                  | every client request; every ACK                              |
+| Responses   | `LoseResponse` gate                           | every server command                                         |
+| File opens  | `OpenErr` gate                                | SEND and CXSUM, before `Deps.OpenFileRef`; client pre-create |
+| File reads  | `WrapReaderAt`                                | SEND buffered frames, CXSUM, client `--verify`               |
+| File writes | `WrapWriter`                                  | client download outputs (`openDownloadOutput`)               |
+| Syscalls    | `internal/sysio`, `Sys`, and syscall wrappers | see below                                                    |
 
 Raw data-path syscalls live in `internal/sysio`. Its faultable functions take
 the injector first and apply `Sys` or the short-call wrappers
@@ -46,17 +46,17 @@ helpers retain their gates where they wrap test-supplied operations or keep
 an ungated helper signature. SEND and CXSUM gate `os.File.Stat` at their
 call sites, and socket setters keep their `setsockopt` gate there too.
 
-| Syscall | Adapter or gate | Sites |
-| ------- | --------------- | ----- |
-| `splice`, `tee`, `poll` | `sysio.ZeroCopyCalls`, FTCP fault wrappers | zero-copy SEND loop |
-| `pipe`, `fcntl` (`F_SETPIPE_SZ`), `dup` | `sysio.Pipe`, `SetPipeSize`, `DupConn` | zero-copy SEND setup |
-| `fadvise`, `readahead` | `sysio.Fadvise`, `Readahead` | SEND sequential hints and frame readahead |
-| `fstat` | `Sys` before `os.File.Stat`, or `sysio.FileID` | SEND and CXSUM file stats, background fsync batch |
-| `fdatasync`, `syncfs`, `dup` | `sysio.Fdatasync`, `Syncfs`, `Dup` | fsync worker (`fsync.WithFaults`) and `SyncfsDir` |
-| `copy_file_range` | `sysio.CopyFileRange` | daemonless local copies |
-| `mmap`, `mincore`, `fadvise` | `sysio.Mmap`, `Mincore`, `Fadvise` | page-cache probe, restore, and eviction |
-| `setsockopt` | `Sys` before TCP socket setters | `SetNoDelay`, socket buffer sizes, and `TCP_USER_TIMEOUT` on dial and accept; `TCP_NOTSENT_LOWAT` on probes |
-| `getsockopt` | `sysio.TCPRateReader` | an adaptive SEND's `TCP_INFO` delivery-rate and bottleneck reads |
+| Syscall                                 | Adapter or gate                                | Sites                                                                                                       |
+|-----------------------------------------|------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| `splice`, `tee`, `poll`                 | `sysio.ZeroCopyCalls`, FTCP fault wrappers     | zero-copy SEND loop                                                                                         |
+| `pipe`, `fcntl` (`F_SETPIPE_SZ`), `dup` | `sysio.Pipe`, `SetPipeSize`, `DupConn`         | zero-copy SEND setup                                                                                        |
+| `fadvise`, `readahead`                  | `sysio.Fadvise`, `Readahead`                   | SEND sequential hints and frame readahead                                                                   |
+| `fstat`                                 | `Sys` before `os.File.Stat`, or `sysio.FileID` | SEND and CXSUM file stats, background fsync batch                                                           |
+| `fdatasync`, `syncfs`, `dup`            | `sysio.Fdatasync`, `Syncfs`, `Dup`             | fsync worker (`fsync.WithFaults`) and `SyncfsDir`                                                           |
+| `copy_file_range`                       | `sysio.CopyFileRange`                          | daemonless local copies                                                                                     |
+| `mmap`, `mincore`, `fadvise`            | `sysio.Mmap`, `Mincore`, `Fadvise`             | page-cache probe, restore, and eviction                                                                     |
+| `setsockopt`                            | `Sys` before TCP socket setters                | `SetNoDelay`, socket buffer sizes, and `TCP_USER_TIMEOUT` on dial and accept; `TCP_NOTSENT_LOWAT` on probes |
+| `getsockopt`                            | `sysio.TCPRateReader`                          | an adaptive SEND's `TCP_INFO` delivery-rate and bottleneck reads                                            |
 
 Ungated adapters cover TCP byte counts, idle-socket peeks, descriptor close,
 unmapping, system memory, metadata extraction, and directory or progress
@@ -173,34 +173,34 @@ usually get through.
 The last column says what should catch each fault. The pbt-faults property
 tests check it.
 
-| Family | Kind                         | Injected at                                                          | Expected detector or outcome                                                 |
-| ------ | ---------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| NET    | `delay` ⏱                    | each read and write                                                  | liveness only                                                                |
-| NET    | `pause` ⏱                    | each read and write                                                  | deadlines fire, even if set mid-pause; `Close` ends it                       |
-| NET    | `reset`                      | each read and write; later reads fail as reset                       | loud error; the pool evicts; ACK retries; resume converges                   |
-| NET    | `partial`                    | each write: a prefix, then a reset                                   | loud error                                                                   |
-| NET    | `eof`                        | each read: the stream ends early, and later writes fail with `EPIPE` | premature EOF is an error, never success                                     |
-| NET    | `flip`                       | each read: one bit                                                   | AEAD tag, framed-body/CXSUM hash, window hash; plaintext lines unprotected   |
-| NET    | `drop`                       | each read: a span removed                                            | as `flip`, plus frame offsets and lengths                                    |
-| NET    | `dup`                        | each read: a span delivered twice                                    | as `drop`; a duplicated `OK` must not end a second request                   |
-| NET    | `reorder`                    | each read: two adjacent spans swapped                                | as `flip`                                                                    |
-| NET    | `dial.fail`, `dial.slow` ⏱   | each client dial                                                     | dial error, counted; the request fails or retries                            |
-| NET    | `accept.fail`                | each server accept: a temporary error in its place                   | `Serve` retries the accept; the client sees EOF or a reset                   |
-| NET    | `rate` ⏱                     | each `TCP_INFO` delivery-rate read: 1 MiB per drawn duration         | only the codec changes; the copy completes                                   |
-| MSG    | `lose-response`              | each server command, after applying it                               | the client sees a reset; ACK retries must be idempotent                      |
-| MSG    | `dup`                        | each client ACK: sent twice                                          | idempotent server state                                                      |
-| MSG    | `delay` ⏱                    | each client request                                                  | requests on other connections overtake it                                    |
-| MSG    | `busy`                       | each accept, on a server requiring auth                              | `ERR BUSY`; the client retries the handshake                                 |
-| DISK   | `open.enoent`, `open.eio`    | each SEND and CXSUM open                                             | 404 until a later round delivers it; or a loud error                          |
-| DISK   | `read.eio`, `read.latency` ⏱ | each buffered SEND, CXSUM, and verify read                           | loud error; liveness. Spliced frames: SYS `splice`                           |
-| DISK   | `read.flip`                  | each SEND, CXSUM, and verify read: one bit                           | `--verify`; the next run fetches the file again                              |
-| DISK   | `write.eio`, `write.enospc`  | each 64 KiB block of a client output                                 | loud error at the block; resume repairs                                      |
-| DISK   | `write.short`, `write.torn`  | each output block: stops inside it                                   | loud error; a short write breaks `io.Writer` and must be caught              |
-| DISK   | `write.latency` ⏱            | each output block                                                    | liveness only                                                                |
-| DISK   | `write.lost`, `write.flip`   | each output block: skipped (seekable outputs only), or one bit       | `--verify`; the next run fetches the file again                              |
-| SYS    | `<syscall>.fail`             | each gated syscall                                                   | hard errors loud; advisory calls skipped; `EINTR` retried                    |
-| SYS    | `<syscall>.latency` ⏱        | each gated syscall                                                   | liveness only                                                                |
-| SYS    | `<syscall>.short`            | each splice, tee, or copy_file_range: fewer bytes                    | handled by the caller's loop                                                 |
+| Family | Kind                         | Injected at                                                          | Expected detector or outcome                                               |
+|--------|------------------------------|----------------------------------------------------------------------|----------------------------------------------------------------------------|
+| NET    | `delay` ⏱                    | each read and write                                                  | liveness only                                                              |
+| NET    | `pause` ⏱                    | each read and write                                                  | deadlines fire, even if set mid-pause; `Close` ends it                     |
+| NET    | `reset`                      | each read and write; later reads fail as reset                       | loud error; the pool evicts; ACK retries; resume converges                 |
+| NET    | `partial`                    | each write: a prefix, then a reset                                   | loud error                                                                 |
+| NET    | `eof`                        | each read: the stream ends early, and later writes fail with `EPIPE` | premature EOF is an error, never success                                   |
+| NET    | `flip`                       | each read: one bit                                                   | AEAD tag, framed-body/CXSUM hash, window hash; plaintext lines unprotected |
+| NET    | `drop`                       | each read: a span removed                                            | as `flip`, plus frame offsets and lengths                                  |
+| NET    | `dup`                        | each read: a span delivered twice                                    | as `drop`; a duplicated `OK` must not end a second request                 |
+| NET    | `reorder`                    | each read: two adjacent spans swapped                                | as `flip`                                                                  |
+| NET    | `dial.fail`, `dial.slow` ⏱   | each client dial                                                     | dial error, counted; the request fails or retries                          |
+| NET    | `accept.fail`                | each server accept: a temporary error in its place                   | `Serve` retries the accept; the client sees EOF or a reset                 |
+| NET    | `rate` ⏱                     | each `TCP_INFO` delivery-rate read: 1 MiB per drawn duration         | only the codec changes; the copy completes                                 |
+| MSG    | `lose-response`              | each server command, after applying it                               | the client sees a reset; ACK retries must be idempotent                    |
+| MSG    | `dup`                        | each client ACK: sent twice                                          | idempotent server state                                                    |
+| MSG    | `delay` ⏱                    | each client request                                                  | requests on other connections overtake it                                  |
+| MSG    | `busy`                       | each accept, on a server requiring auth                              | `ERR BUSY`; the client retries the handshake                               |
+| DISK   | `open.enoent`, `open.eio`    | each SEND and CXSUM open                                             | 404 until a later round delivers it; or a loud error                       |
+| DISK   | `read.eio`, `read.latency` ⏱ | each buffered SEND, CXSUM, and verify read                           | loud error; liveness. Spliced frames: SYS `splice`                         |
+| DISK   | `read.flip`                  | each SEND, CXSUM, and verify read: one bit                           | `--verify`; the next run fetches the file again                            |
+| DISK   | `write.eio`, `write.enospc`  | each 64 KiB block of a client output                                 | loud error at the block; resume repairs                                    |
+| DISK   | `write.short`, `write.torn`  | each output block: stops inside it                                   | loud error; a short write breaks `io.Writer` and must be caught            |
+| DISK   | `write.latency` ⏱            | each output block                                                    | liveness only                                                              |
+| DISK   | `write.lost`, `write.flip`   | each output block: skipped (seekable outputs only), or one bit       | `--verify`; the next run fetches the file again                            |
+| SYS    | `<syscall>.fail`             | each gated syscall                                                   | hard errors loud; advisory calls skipped; `EINTR` retried                  |
+| SYS    | `<syscall>.latency` ⏱        | each gated syscall                                                   | liveness only                                                              |
+| SYS    | `<syscall>.short`            | each splice, tee, or copy_file_range: fewer bytes                    | handled by the caller's loop                                               |
 
 NET `rate` stands in for a connection in slow start or on a slower path
 without shaping the network: a reading drawn from

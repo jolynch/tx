@@ -348,7 +348,7 @@ func encodeManifest(e *manifestEmitter, verbose bool, pageCache bool) error {
 	var pages map[string]*pagecache.CacheEntry
 	if pageCache {
 		// LoadDirectory keys its result map by absolute paths (it calls
-		// filepath.Abs internally) while WalkManifestEntries below yields
+		// filepath.Abs internally) while the walk below yields
 		// FullPath in whatever form the root was passed. Normalize once so the
 		// two lookups agree even when the server was launched with a relative
 		// chroot.
@@ -357,7 +357,7 @@ func encodeManifest(e *manifestEmitter, verbose bool, pageCache bool) error {
 		}
 		pages, _ = pagecache.LoadDirectory(e.root, 0)
 	}
-	return encoding.WalkManifestEntries(e.root, func(result encoding.WalkResult) error {
+	return e.deps.WalkTree(e.root, func(result encoding.WalkResult) error {
 		entry := result.Entry
 		if pages != nil && entry.Type == encoding.EntryTypeFile && entry.Size > 0 {
 			if ce, ok := pages[result.FullPath]; ok && !ce.Empty() {

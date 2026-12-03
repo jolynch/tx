@@ -37,12 +37,12 @@ Connections are probed and warmed before measurement.
 
 Four implementations distinguish the effects:
 
-| Implementation | Verification workers | Work within one batch | Checksum computation and frames | CSV build |
-|---|---:|---|---|---|
-| Sequential | c | Local hashing, then CXSUM | Both hash algorithms; per-item hashers and frame formatting | `sequential` |
-| Overlap | c | Local hashing alongside CXSUM | Same as sequential | `overlap` |
-| Optimized overlap | c | Local hashing alongside CXSUM | Requested algorithms, reused hashers/buffers, pooled frame formatting | `optimized` |
-| Batch pipeline | 2c | Local hashing, then CXSUM; other batches can overlap | Same as sequential | `pipeline` |
+| Implementation    | Verification workers | Work within one batch                                | Checksum computation and frames                                       | CSV build    |
+|-------------------|---------------------:|------------------------------------------------------|-----------------------------------------------------------------------|--------------|
+| Sequential        |                    c | Local hashing, then CXSUM                            | Both hash algorithms; per-item hashers and frame formatting           | `sequential` |
+| Overlap           |                    c | Local hashing alongside CXSUM                        | Same as sequential                                                    | `overlap`    |
+| Optimized overlap |                    c | Local hashing alongside CXSUM                        | Requested algorithms, reused hashers/buffers, pooled frame formatting | `optimized`  |
+| Batch pipeline    |                   2c | Local hashing, then CXSUM; other batches can overlap | Same as sequential                                                    | `pipeline`   |
 
 The 48-case cached matrix compares sequential, overlap, and optimized overlap
 across all sizes, CPU budgets, and connection counts. There are six alternating
@@ -76,15 +76,15 @@ controls; the combined gain cannot be attributed to overlap alone.
 
 ![Throughput with overlapped hashing and serial checksum optimizations](plots/verify-simple.png)
 
-| Comparison | Scope | Throughput change, 95% interval | CPU per GiB change |
-|---|---|---:|---:|
-| Overlap / sequential | All 48 cases | +7.1% (+4.3% to +10.6%) | +17.9% |
-| Overlap / sequential | c=1 | +19.8% (+15.3% to +24.0%) | +32.7% |
-| Overlap / sequential | Planned c | −4.3% (−7.2% to −0.9%) | +4.9% |
-| Optimized overlap / sequential | All 48 cases | +32.7% (+25.4% to +41.1%) | −1.0% |
-| Optimized overlap / sequential | c=1 | +53.0% (+44.1% to +64.5%) | +13.9% |
-| Optimized overlap / sequential | Planned c | +15.1% (+9.2% to +21.4%) | −14.0% |
-| Optimized overlap / batch pipeline | Eight cores, 12 cases | +15.8% (+10.2% to +22.4%) | −17.3% |
+| Comparison                         | Scope                 | Throughput change, 95% interval | CPU per GiB change |
+|------------------------------------|-----------------------|--------------------------------:|-------------------:|
+| Overlap / sequential               | All 48 cases          |         +7.1% (+4.3% to +10.6%) |             +17.9% |
+| Overlap / sequential               | c=1                   |       +19.8% (+15.3% to +24.0%) |             +32.7% |
+| Overlap / sequential               | Planned c             |          −4.3% (−7.2% to −0.9%) |              +4.9% |
+| Optimized overlap / sequential     | All 48 cases          |       +32.7% (+25.4% to +41.1%) |              −1.0% |
+| Optimized overlap / sequential     | c=1                   |       +53.0% (+44.1% to +64.5%) |             +13.9% |
+| Optimized overlap / sequential     | Planned c             |        +15.1% (+9.2% to +21.4%) |             −14.0% |
+| Optimized overlap / batch pipeline | Eight cores, 12 cases |       +15.8% (+10.2% to +22.4%) |             −17.3% |
 
 Against the sequential control, optimized overlap reduces allocation count by
 40.7% and allocated bytes by 23.9%. Its overall CPU per GiB change is within
@@ -101,13 +101,13 @@ the combined proposal.
 Eight-core throughput against the batch pipeline, in MiB/s:
 
 | File size | c=1 pipeline (2 workers) | c=1 optimized overlap (1 worker) | c=16 pipeline (32 workers) | c=16 optimized overlap (16 workers) |
-|---|---:|---:|---:|---:|
-| 4 KiB | 340 | 400 | 693 | 812 |
-| 16 KiB | 1,180 | 1,309 | 2,041 | 2,595 |
-| 64 KiB | 2,446 | 2,778 | 4,995 | 5,606 |
-| 1 MiB | 3,884 | 4,242 | 7,942 | 9,180 |
-| 4 MiB | 3,704 | 4,075 | 7,553 | 9,207 |
-| 16 MiB | 3,456 | 4,233 | 7,634 | 8,906 |
+|-----------|-------------------------:|---------------------------------:|---------------------------:|------------------------------------:|
+| 4 KiB     |                      340 |                              400 |                        693 |                                 812 |
+| 16 KiB    |                    1,180 |                            1,309 |                      2,041 |                               2,595 |
+| 64 KiB    |                    2,446 |                            2,778 |                      4,995 |                               5,606 |
+| 1 MiB     |                    3,884 |                            4,242 |                      7,942 |                               9,180 |
+| 4 MiB     |                    3,704 |                            4,075 |                      7,553 |                               9,207 |
+| 16 MiB    |                    3,456 |                            4,233 |                      7,634 |                               8,906 |
 
 ## Read-latency sensitivity
 
@@ -128,13 +128,13 @@ gp3 (interval 96.2% to 100.4%) and **96.0%** for i4i (89.2% to 102.1%). These ga
 come from overlapping the two serial read streams.
 
 | Model | File size | Sequential MiB/s | Overlap MiB/s | Optimized overlap MiB/s |
-|---|---|---:|---:|---:|
-| gp3 | 4 KiB | 3.50 | 6.97 | 6.98 |
-| gp3 | 64 KiB | 52.74 | 104.13 | 104.05 |
-| gp3 | 4 MiB | 420.60 | 821.70 | 836.10 |
-| i4i | 4 KiB | 21.09 | 41.16 | 41.62 |
-| i4i | 64 KiB | 295.60 | 575.55 | 564.41 |
-| i4i | 4 MiB | 1,621.03 | 3,249.11 | 3,108.47 |
+|-------|-----------|-----------------:|--------------:|------------------------:|
+| gp3   | 4 KiB     |             3.50 |          6.97 |                    6.98 |
+| gp3   | 64 KiB    |            52.74 |        104.13 |                  104.05 |
+| gp3   | 4 MiB     |           420.60 |        821.70 |                  836.10 |
+| i4i   | 4 KiB     |            21.09 |         41.16 |                   41.62 |
+| i4i   | 64 KiB    |           295.60 |        575.55 |                  564.41 |
+| i4i   | 4 MiB     |         1,621.03 |      3,249.11 |                3,108.47 |
 
 ## Evidence and limits
 
@@ -193,13 +193,13 @@ allocations fall about 25%, from roughly 40 to 30 per file. Across all sizes,
 CPU/GiB falls 2.6%, allocation count falls 20.0%, and allocated bytes fall 3.8%.
 
 | File size | Throughput change, 95% interval | CPU/GiB change | Allocation count change |
-|---|---:|---:|---:|
-| 4 KiB | +6.1% (+2.9% to +9.1%) | −6.1% | −25.0% |
-| 16 KiB | +3.9% (+0.8% to +6.3%) | −4.6% | −24.9% |
-| 64 KiB | +5.2% (+3.1% to +7.4%) | −4.4% | −24.6% |
-| 1 MiB | +1.5% (−0.5% to +3.3%) | −1.1% | −19.9% |
-| 4 MiB | +0.5% (−3.9% to +4.8%) | +0.5% | −11.7% |
-| 16 MiB | −0.1% (−3.5% to +3.2%) | +0.2% | −12.4% |
+|-----------|--------------------------------:|---------------:|------------------------:|
+| 4 KiB     |          +6.1% (+2.9% to +9.1%) |          −6.1% |                  −25.0% |
+| 16 KiB    |          +3.9% (+0.8% to +6.3%) |          −4.6% |                  −24.9% |
+| 64 KiB    |          +5.2% (+3.1% to +7.4%) |          −4.4% |                  −24.6% |
+| 1 MiB     |          +1.5% (−0.5% to +3.3%) |          −1.1% |                  −19.9% |
+| 4 MiB     |          +0.5% (−3.9% to +4.8%) |          +0.5% |                  −11.7% |
+| 16 MiB    |          −0.1% (−3.5% to +3.2%) |          +0.2% |                  −12.4% |
 
 At eight cores and eight connections, median 4 KiB throughput is
 798 → 853 MiB/s. Large-file throughput as a group is +0.6% (−1.9% to +3.2%),

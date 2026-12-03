@@ -260,6 +260,41 @@ func TestSuiteCompressedTransferCase(t *testing.T) {
 	}
 }
 
+func TestSuiteSyncCase(t *testing.T) {
+	c := suiteSettings("full").syncCase()
+	if c.Env["TX_BENCH_SYNC_FILES"] != strconv.Itoa(512<<10) {
+		t.Fatalf("full tree size = %q", c.Env["TX_BENCH_SYNC_FILES"])
+	}
+	if c.worstCase() != suiteSyncTimeout || !slices.Contains(c.Argv, "-timeout="+suiteSyncTimeout.String()) {
+		t.Fatalf("case is not bounded by its own timeout: worst case %v, argv %q", c.worstCase(), c.Argv)
+	}
+	if pkg := c.Argv[len(c.Argv)-1]; pkg != "./internal/cmd/filexfercli" {
+		t.Fatalf("package %q is not last in argv %q", pkg, c.Argv)
+	}
+	if len(c.Series) != 9 {
+		t.Fatalf("%d series, want 9: %q", len(c.Series), c.Series)
+	}
+	var out strings.Builder
+	for range c.Repeats {
+		for _, name := range c.Series {
+			fmt.Fprintf(&out, "%s 	 1	 855442918 ns/op	 406706924 client-walk-ns/op	 428700042 excess-ns/op	 39283440 peak-heap-B	 426589284 server-walk-ns/op	 1847528 B/op	 6924 allocs/op\n", name)
+		}
+	}
+	log := filepath.Join(t.TempDir(), "case.log")
+	if err := os.WriteFile(log, []byte(out.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	samples, missing, err := readSuiteBenchmarks(log, c)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("readSuiteBenchmarks: missing %q, err %v", missing, err)
+	}
+	for _, name := range c.Series {
+		if got := samples[name]; len(got) != c.Repeats || got[0]["excess-ns/op"] != 428700042 || got[0]["peak-heap-B"] != 39283440 {
+			t.Fatalf("%s: unexpected samples %v", name, got)
+		}
+	}
+}
+
 func TestSuiteSSDWorkloads(t *testing.T) {
 	for _, profile := range []string{"smoke", "full"} {
 		cases := suiteSettings(profile).SSD

@@ -370,11 +370,11 @@ whose flags differ. For `local`, `--` goes to `tx recv copy` and repeatable
 
 `tx-bench` assembles each command as `tx <cmd> DEFAULTS... TX_ARGS... MANAGED...`:
 
-| Kind | `tx send tree` | `tx recv copy` | Rule |
-|------|----------------|----------------|------|
-| Defaults | `--exit-after never` | `--verify none` | Placed before `TX_ARGS`, so yours win (Go flags keep the last value) |
-| Managed | `--listen`, `--exit-with stdin`, `--stats`, `--trace`, `CHROOT`; `-p`/`-f` only with `--trace` | `--stats`, `--trace`, `REMOTE_SRC`, `LOCAL_DST`; `-p`/`-f` only with `--trace` | Set by `tx-bench`; passing one in `TX_ARGS` is a usage error naming the `tx-bench` option to use instead (`-l`, `--trace`, `--go-trace`, …). Without `--trace`, your own `-p`/`-f` progress targets pass through. |
-| Read, then passed through | `--require-auth-token[-file]`, `--require-client-recipient[-file]` | `--skip-write`, `--encrypt`, `-k`, `-t`, `--auth-token-file`, `--require-server-recipient[-file]` | `--skip-write` turns off the `DST` check. The client auth flags are also given to the `tx recv get` fetches of sender state. A user-supplied server allowlist flag turns `--auth` off and is not echoed into the printed `recv-copy` command. |
+| Kind                      | `tx send tree`                                                                                 | `tx recv copy`                                                                                    | Rule                                                                                                                                                                                                                                          |
+|---------------------------|------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Defaults                  | `--exit-after never`                                                                           | `--verify none`                                                                                   | Placed before `TX_ARGS`, so yours win (Go flags keep the last value)                                                                                                                                                                          |
+| Managed                   | `--listen`, `--exit-with stdin`, `--stats`, `--trace`, `CHROOT`; `-p`/`-f` only with `--trace` | `--stats`, `--trace`, `REMOTE_SRC`, `LOCAL_DST`; `-p`/`-f` only with `--trace`                    | Set by `tx-bench`; passing one in `TX_ARGS` is a usage error naming the `tx-bench` option to use instead (`-l`, `--trace`, `--go-trace`, …). Without `--trace`, your own `-p`/`-f` progress targets pass through.                             |
+| Read, then passed through | `--require-auth-token[-file]`, `--require-client-recipient[-file]`                             | `--skip-write`, `--encrypt`, `-k`, `-t`, `--auth-token-file`, `--require-server-recipient[-file]` | `--skip-write` turns off the `DST` check. The client auth flags are also given to the `tx recv get` fetches of sender state. A user-supplied server allowlist flag turns `--auth` off and is not echoed into the printed `recv-copy` command. |
 
 `tx-bench` recognizes these flags in every form Go's `flag` package accepts:
 `-x v`, `--x v`, `-x=v`, and `--x=v`. Repeatable tx flags (`-t`, the server
@@ -399,19 +399,19 @@ and prints `... -- --encrypt auto -t TOKEN` in the `recv-copy` command.
 
 ### Common Commands
 
-| Goal | Command |
-|------|---------|
-| Default two-host benchmark | `tx-bench remote send-tree -s 10GiB` / `tx-bench remote recv-copy HOST -e FP` |
-| Cold sender cache every run | `tx-bench remote send-tree -c 0%` |
-| Dataset twice the size of RAM | `tx-bench remote send-tree -s 200%mem` |
-| Half-full disk | `tx-bench remote send-tree --fill 50%` |
-| Your own data (auth and encryption on by default) | `tx-bench remote send-tree -i /srv/photos -c 0%` |
-| Truly cold, metadata included (root) | `sudo tx-bench remote send-tree -c 0% --cache-drop-meta` |
-| zstd only, 8 workers | `tx-bench remote recv-copy HOST -e FP -- --compress zstd --concurrency 8` |
-| Gentle mode, limited sender | `tx-bench remote send-tree -- --bwlimit 1GiB` / `tx-bench remote recv-copy HOST -- --mode gentle` |
-| More measured runs, no warmup | `tx-bench remote recv-copy HOST -w 0 -n 10` |
-| Full timelines on both sides | `tx-bench remote send-tree --trace s.jsonl` / `tx-bench remote recv-copy HOST --trace c.jsonl`, then `tx-bench report c.jsonl` |
-| A/B two tx builds | `tx-bench remote recv-copy HOST --tx ./tx-new` (the sender's `--tx` sets its side) |
-| Re-print an earlier report | `tx-bench report tx-bench-20261001T142233Z.json` |
-| Single host smoke test | `tx-bench local -s 256MiB -n 1` |
-| Single host, zero-copy off | `tx-bench local -s 1GiB --send-arg --disable-zero-copy` |
+| Goal                                              | Command                                                                                                                        |
+|---------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------|
+| Default two-host benchmark                        | `tx-bench remote send-tree -s 10GiB` / `tx-bench remote recv-copy HOST -e FP`                                                  |
+| Cold sender cache every run                       | `tx-bench remote send-tree -c 0%`                                                                                              |
+| Dataset twice the size of RAM                     | `tx-bench remote send-tree -s 200%mem`                                                                                         |
+| Half-full disk                                    | `tx-bench remote send-tree --fill 50%`                                                                                         |
+| Your own data (auth and encryption on by default) | `tx-bench remote send-tree -i /srv/photos -c 0%`                                                                               |
+| Truly cold, metadata included (root)              | `sudo tx-bench remote send-tree -c 0% --cache-drop-meta`                                                                       |
+| zstd only, 8 workers                              | `tx-bench remote recv-copy HOST -e FP -- --compress zstd --concurrency 8`                                                      |
+| Gentle mode, limited sender                       | `tx-bench remote send-tree -- --bwlimit 1GiB` / `tx-bench remote recv-copy HOST -- --mode gentle`                              |
+| More measured runs, no warmup                     | `tx-bench remote recv-copy HOST -w 0 -n 10`                                                                                    |
+| Full timelines on both sides                      | `tx-bench remote send-tree --trace s.jsonl` / `tx-bench remote recv-copy HOST --trace c.jsonl`, then `tx-bench report c.jsonl` |
+| A/B two tx builds                                 | `tx-bench remote recv-copy HOST --tx ./tx-new` (the sender's `--tx` sets its side)                                             |
+| Re-print an earlier report                        | `tx-bench report tx-bench-20261001T142233Z.json`                                                                               |
+| Single host smoke test                            | `tx-bench local -s 256MiB -n 1`                                                                                                |
+| Single host, zero-copy off                        | `tx-bench local -s 1GiB --send-arg --disable-zero-copy`                                                                        |

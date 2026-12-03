@@ -6,6 +6,14 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Bugs
 
+- **A resume keys hard links without their target.** `makeStableEntryKey`
+  (`internal/cmd/filexfercli/cli_transfer.go`) builds the key that carries
+  progress across a resume from path, type, size, mtime, mode, and symlink
+  target, but not a hard link's target. A link retargeted on the source
+  between runs keeps its saved progress and may never point at its new
+  target. Add the target's path, resolved within each manifest, as the sync
+  delta's `entryMatcher` does. Unconfirmed whether a link's progress is
+  saved before an interruption.
 - **A resume does not compare split windows across runs.** Windows a resume
   skips, because an earlier run received them, report no version, so a
   writer that changes the file between runs and restores its size and mtime

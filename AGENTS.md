@@ -172,6 +172,11 @@ Start at the [docs index](docs/README.md), then open only the reference needed:
 - Write byte sizes and rates in binary units: KiB, MiB, GiB, MiB/s. "MB" is
   ambiguous, and many readers take it to mean MiB. Bit rates stay decimal
   (Mbps, Gbps). Go benchmarks report decimal MB/s; convert before quoting.
+- Align Markdown tables: pad every cell to its column's widest cell, so
+  each row of a table has the same length and its pipes line up, and
+  match the separator row (`|---|`) to those widths. Keep the table's
+  existing column alignment markers. Shorten a cell rather than let one
+  row stretch the whole table.
 - Commit messages: use an imperative subject of 60 characters or fewer.
   Add a body only when needed for key context about what changed and why;
   keep it to a few sentences, separated from the subject by a blank line,
@@ -342,10 +347,12 @@ PROBE -> TXFER (FM/1 manifest) -> SEND (FX/1 frames) -> ACK -> STATUS
 
 `ftcp.Serve` dispatches parsed requests to handlers shaped like
 `(ctx, Request, io.Writer, Deps)`. `Deps` embeds `store.Interface` and adds the
-two concerns that are not the store's business (`Root`,
-`EnqueueCacheRestoreBatch`); `runtimeDeps` embeds the store, so store methods
-are promoted rather than forwarded. Build it with
-`NewRuntimeDeps(st, WithRoot(...), WithPool(...))` — the store is a required
+concerns that are not the store's business (`Root`,
+`EnqueueCacheRestoreBatch`, and `WalkTree`, the TXFER and SYNC walk);
+`runtimeDeps` embeds the store, so store methods are promoted rather than
+forwarded. Build it with
+`NewRuntimeDeps(st, WithRoot(...), WithPool(...))` — `WithWalker` replaces the
+filesystem walk for benchmarks — and the store is a required
 argument because there is no process-wide fallback. `Serve` creates and closes
 one when `ServerOptions.Deps` is nil, exactly as it does the restore pool.
 `ServerOptions.Events` (also handed to that store via `store.WithEvents`)
@@ -496,6 +503,9 @@ mirrors STATUS JSON.
   operations, and an in-memory client-server copy under `internal/bench`.
   That copy also backs `TestTransferCostRatio` (`make bench-throughput`, its
   own CI job), which is skipped unless `TX_BENCH_THROUGHPUT_SIZE` is set.
+  `BenchmarkSyncInMemory` (`internal/cmd/filexfercli`) syncs generated nested
+  trees, with both walks waiting a drive's read latency; the suite runs it
+  as the `sync` case.
   Benchmarks that must reach unexported functions — request splitting and
   body parsing — live in their own package instead, and every package
   carrying benchmarks is listed in the Makefile's `bench` target, which is

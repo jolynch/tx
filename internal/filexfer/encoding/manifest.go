@@ -346,6 +346,10 @@ func ParseManifestEntry(line string, prevPath string, prevMtime string) (Manifes
 	return entry, pathResolved, mtimeResolved, nil
 }
 
+// Walker yields the manifest entries under root in walk order, as
+// WalkManifestEntries does. Benchmarks substitute a synthetic tree.
+type Walker func(root string, fn func(WalkResult) error) error
+
 // WalkManifestEntries streams filesystem-derived manifest entries in walk order.
 func WalkManifestEntries(root string, fn func(WalkResult) error) error {
 	root = filepath.Clean(root)

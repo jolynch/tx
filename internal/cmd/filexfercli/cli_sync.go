@@ -52,6 +52,9 @@ type syncArgs struct {
 	// Empty / "none" disables cache-map exchange; "recv" asks the server
 	// to restore its page cache from the supplied pc:<hex> snapshots.
 	cacheMap string
+	// walk replaces the walk of the target directory; nil walks the
+	// filesystem. Benchmarks use it to walk a synthetic tree.
+	walk encoding.Walker
 	// logPrefix labels the convergence / progress log lines. Defaults to
 	// "sync"; copy's end-of-transfer call sets "copy-converge" so the
 	// origin is clear.
@@ -218,7 +221,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		if round == 0 && cfg.initialOldManifest != nil {
 			oldManifest = cfg.initialOldManifest
 		} else {
-			oldManifest, err = scanLocalDir(ps.TargetDir, serverManifest)
+			oldManifest, err = scanLocalDirWith(cfg.walk, ps.TargetDir, serverManifest)
 			if err != nil {
 				fmt.Fprintf(stderr, "scan local directory failed: %v\n", err)
 				return 1
@@ -265,13 +268,14 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		for _, e := range oldManifest.Entries {
 			oldByPath[e.Path] = e
 		}
+		match := newEntryMatcher(oldManifest.Entries, newManifest.Entries)
 		var newFiles, staleFiles []tx.ManifestEntry
 		var sameFiles int
 		var newBytes, staleBytes int64
 		for i := range newManifest.Entries {
 			entry := newManifest.Entries[i]
 			if old, ok := oldByPath[entry.Path]; ok {
-				if manifestEntryMatches(old, entry) {
+				if match.matches(old, entry) {
 					// The merged manifest below shares newManifest.Entries, so
 					// this carries the progress into it.
 					newManifest.Entries[i].Progress = tx.ManifestProgress{AckBytes: entry.Size, MetadataDone: true}

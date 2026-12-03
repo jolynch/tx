@@ -132,7 +132,7 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 	if err := e.start(parsed.manifestHints); err != nil {
 		return manifestErr(err)
 	}
-	err = encoding.WalkManifestEntries(root, func(result encoding.WalkResult) error {
+	err = deps.WalkTree(root, func(result encoding.WalkResult) error {
 		entry := result.Entry
 		// Mark in pathIndex that this path still exists on disk.
 		matched, isMatch := pathIndex[xxh3.Hash128([]byte(entry.Path))]
@@ -140,7 +140,7 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 			matched.seen = true
 		}
 
-		// This mirrors the client's manifestEntryMatches check for regular
+		// This mirrors the client's entryMatcher check for regular
 		// files: identical size, mtime, and mode mean the client already
 		// has the file and will skip it.
 		if entry.Type == encoding.EntryTypeFile && isMatch &&
