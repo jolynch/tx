@@ -2,6 +2,8 @@ package encoding
 
 import (
 	"bytes"
+	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/jolynch/tx/internal/pagecache"
@@ -44,6 +46,67 @@ func TestEncodePageCacheEntryRoundTrip(t *testing.T) {
 				t.Fatalf("bits = %08b, want %08b", gotBits, tc.bits)
 			}
 		})
+	}
+}
+
+// TestEncodePageCacheEntryCapacityFollowsLength encodes residency bitmaps
+// of many file sizes and patterns. A caller such as the SYNC walk holds
+// many blobs at once, so each blob's capacity must stay within twice its
+// length rather than the worst-case size the encoder buffers into, and it
+// must still decode to the same bitmap.
+func TestEncodePageCacheEntryCapacityFollowsLength(t *testing.T) {
+	patterns := []struct {
+		name     string
+		resident func(page, numPages int, rng *rand.Rand) bool
+	}{
+		{"first page", func(p, _ int, _ *rand.Rand) bool { return p == 0 }},
+		{"last page", func(p, n int, _ *rand.Rand) bool { return p == n-1 }},
+		{"all pages", func(int, int, *rand.Rand) bool { return true }},
+		{"alternating", func(p, _ int, _ *rand.Rand) bool { return p%2 == 0 }},
+		{"every 64th", func(p, _ int, _ *rand.Rand) bool { return p%64 == 0 }},
+		{"random half", func(_, _ int, rng *rand.Rand) bool { return rng.Intn(2) == 0 }},
+	}
+	// One page up to 4 GiB of 4 KiB pages.
+	sizes := []int{1, 7, 8, 9, 100, 4096, 65536, 262144, 1 << 20}
+	for _, numPages := range sizes {
+		for _, pat := range patterns {
+			t.Run(fmt.Sprintf("%d pages/%s", numPages, pat.name), func(t *testing.T) {
+				rng := rand.New(rand.NewSource(int64(numPages)))
+				bits := make([]byte, (numPages+7)/8)
+				resident := false
+				for p := 0; p < numPages; p++ {
+					if pat.resident(p, numPages, rng) {
+						bits[p/8] |= 1 << (p % 8)
+						resident = true
+					}
+				}
+				if !resident {
+					bits[0] = 1
+				}
+				var src pagecache.CacheEntry
+				if err := src.SetPageBits(bits, numPages); err != nil {
+					t.Fatalf("SetPageBits: %v", err)
+				}
+				blob, err := EncodePageCacheEntry(&src)
+				if err != nil {
+					t.Fatalf("EncodePageCacheEntry: %v", err)
+				}
+				if len(blob) == 0 {
+					t.Fatal("empty blob for a non-empty entry")
+				}
+				if cap(blob) > 2*len(blob) {
+					t.Fatalf("blob of %d bytes has capacity %d, want at most %d", len(blob), cap(blob), 2*len(blob))
+				}
+				var dst pagecache.CacheEntry
+				if err := DecodePageCacheEntry(blob, &dst); err != nil {
+					t.Fatalf("DecodePageCacheEntry: %v", err)
+				}
+				gotBits, gotPages := dst.PageBits()
+				if gotPages != numPages || !bytes.Equal(gotBits, bits) {
+					t.Fatalf("round trip gave %d pages, want %d; bitmaps equal: %v", gotPages, numPages, bytes.Equal(gotBits, bits))
+				}
+			})
+		}
 	}
 }
 

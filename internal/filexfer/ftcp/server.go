@@ -94,9 +94,15 @@ type ServerOptions struct {
 	// zeroCopyMinFrameBytes overrides defaultZeroCopyMinFrameBytes when > 0,
 	// so tests can drive small frames through the zero-copy path.
 	zeroCopyMinFrameBytes int64
+	// syncWalkBufferBytes overrides defaultSyncWalkBufferBytes when > 0, so
+	// tests can run a SYNC walk against a full buffer over a real listener.
+	syncWalkBufferBytes int64
 	// recovery is the budget every connection's recovery checks share;
 	// Serve creates it.
 	recovery *policy.RecoveryBudget
+	// syncWalkSlots limits how many SYNC walks may buffer ahead of their
+	// request at once; Serve creates it.
+	syncWalkSlots chan struct{}
 }
 
 // zeroCopyMinBytes is the smallest frame these options send zero-copy, or
@@ -134,6 +140,7 @@ func Serve(listener net.Listener, opts ServerOptions) error {
 		return fmt.Errorf("auth configuration: %w", err)
 	}
 	opts.recovery = new(policy.RecoveryBudget)
+	opts.syncWalkSlots = make(chan struct{}, maxEarlySyncWalks)
 	deps := opts.Deps
 	if deps == nil {
 		pool := pagecache.NewRestoreWorkerPool(0, 0)
@@ -295,6 +302,8 @@ type connSession struct {
 	socketWriteBufferBytes int
 	syncTimeout            time.Duration
 	maxSyncBodyBytes       int64
+	syncWalkSlots          chan struct{}
+	syncWalkBufferBytes    int64
 	zeroCopyMinBytes       int64
 	targetIODepth          int
 	respOut                io.Writer
@@ -353,6 +362,8 @@ func handleConn(conn net.Conn, opts ServerOptions, auth *authPolicy, release fun
 		socketWriteBufferBytes: opts.SocketWriteBufferBytes,
 		syncTimeout:            opts.SyncTimeout,
 		maxSyncBodyBytes:       maxSyncBodyBytes,
+		syncWalkSlots:          opts.syncWalkSlots,
+		syncWalkBufferBytes:    opts.syncWalkBufferBytes,
 		zeroCopyMinBytes:       opts.zeroCopyMinBytes(),
 		targetIODepth:          opts.TargetIODepth,
 		respOut:                conn,
@@ -745,7 +756,12 @@ func (s *connSession) handleCommand(ctx context.Context, req Request, in io.Read
 		return handlePROBEWithInput(ctx, req, in, out, s.deps, s.targetIODepth, s.gentleCPUPct, s.gentleBWPct, gentleLimiterBurstBytes(s.limiter), keepAliveMS, s.maxSyncBodyBytes)
 	}
 	if req.Verb == VerbSYNC {
-		return handleSYNCWithInput(ctx, req, in, out, s.deps, s.onTransferCreated, s.maxSyncBodyBytes)
+		limits := syncLimits{
+			maxBodyBytes:    s.maxSyncBodyBytes,
+			walkBufferBytes: s.syncWalkBufferBytes,
+			earlyWalks:      s.syncWalkSlots,
+		}
+		return handleSYNCWithInput(ctx, req, in, out, s.deps, s.onTransferCreated, limits)
 	}
 	if req.Verb == VerbTXFER {
 		return handleTXFERWithCallback(ctx, req, out, s.deps, s.onTransferCreated)

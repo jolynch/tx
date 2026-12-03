@@ -31,7 +31,8 @@ func EncodePageCacheEntry(entry *pagecache.CacheEntry) ([]byte, error) {
 
 	// Pre-sized local buffer rather than a pool: the blob escapes to the
 	// caller, so a pooled buffer would force a defensive copy at return.
-	// Sizing capacity up front keeps this to a single allocation.
+	// The size is the worst case; the copy at return keeps a caller that
+	// holds many blobs from holding that worst case for each.
 	hint, err := MaxEncodedFrameSizeBytes(EncodingZstd, int64(len(bits)))
 	if err != nil || hint <= 0 {
 		hint = int64(len(bits)) + 64
@@ -51,7 +52,13 @@ func EncodePageCacheEntry(entry *pagecache.CacheEntry) ([]byte, error) {
 		return nil, fmt.Errorf("zstd close pagecache entry: %w", err)
 	}
 	releasePooledZstdEncoder(enc)
-	return buf.Bytes(), nil
+	blob := buf.Bytes()
+	if cap(blob) > 2*len(blob) {
+		// A residency bitmap usually compresses to a few bytes of a
+		// buffer sized for the bitmap itself.
+		blob = bytes.Clone(blob)
+	}
+	return blob, nil
 }
 
 // DecodePageCacheEntry reverses EncodePageCacheEntry, populating entry in place.

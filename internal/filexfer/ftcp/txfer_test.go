@@ -859,7 +859,7 @@ func TestTXFERAndSYNCDeleteTransferOnWriteFailure(t *testing.T) {
 			if err := encoding.NewFramedBodyWriter(&body, "none", encoding.DefaultBodyChunkSize, 0).Close(); err != nil {
 				t.Fatalf("frame empty manifest: %v", err)
 			}
-			return handleSYNCWithInput(context.Background(), req, &body, out, deps, nil, defaultMaxSyncBodyBytes)
+			return handleSYNCWithInput(context.Background(), req, &body, out, deps, nil, syncLimits{maxBodyBytes: defaultMaxSyncBodyBytes})
 		},
 	}
 	for verb, run := range handlers {

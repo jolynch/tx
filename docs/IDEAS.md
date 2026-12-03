@@ -6,6 +6,13 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Bugs
 
+- **A walk holds each directory's whole listing.** `filepath.WalkDir`
+  reads and sorts every directory before its first callback, so TXFER and
+  SYNC walks hold a directory's full `ReadDir` result, outside the SYNC
+  walk buffer's accounting. Since SYNC walks before its request is valid, a
+  bad request on a directory of millions of entries also waits for that
+  read before its error reply. A walk that reads directories in batches
+  would bound both.
 - **A resume keys hard links without their target.** `makeStableEntryKey`
   (`internal/cmd/filexfercli/cli_transfer.go`) builds the key that carries
   progress across a resume from path, type, size, mtime, mode, and symlink
