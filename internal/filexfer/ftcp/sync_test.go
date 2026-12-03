@@ -372,7 +372,10 @@ func runSYNC(t *testing.T, deps Deps, root string, oldManifest string, comp stri
 
 	var txferID string
 	var out bytes.Buffer
-	if err := handleSYNCWithInput(context.Background(), req, &input, &out, deps, func(id string) { txferID = id }, defaultMaxSyncBodyBytes); err != nil {
+	// A walk buffer of a few entries makes every SYNC test, FuzzSync
+	// included, run the walk against a full buffer.
+	limits := syncLimits{maxBodyBytes: defaultMaxSyncBodyBytes, walkBufferBytes: 512}
+	if err := handleSYNCWithInput(context.Background(), req, &input, &out, deps, func(id string) { txferID = id }, limits); err != nil {
 		t.Fatalf("handleSYNCWithInput: %v", err)
 	}
 	return unframeManifestWire(t, out.Bytes()), txferID
@@ -731,7 +734,7 @@ func TestHandleSYNCRejectsOversizedBody(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err = handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, 64*1024)
+	err = handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, syncLimits{maxBodyBytes: 64 * 1024})
 	if err == nil {
 		t.Fatal("oversized SYNC body was accepted")
 	}
@@ -742,7 +745,7 @@ func TestHandleSYNCRejectsOversizedBody(t *testing.T) {
 
 	// The same body is fine when the server allows room for it.
 	out.Reset()
-	if err := handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, defaultMaxSyncBodyBytes); err != nil {
+	if err := handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, syncLimits{maxBodyBytes: defaultMaxSyncBodyBytes}); err != nil {
 		t.Fatalf("body within the cap was rejected: %v", err)
 	}
 }
@@ -769,7 +772,7 @@ func TestHandleSYNCRejectsDeclaredOversizeBeforeDecompressing(t *testing.T) {
 	t.Logf("%d wire bytes declaring %d logical bytes", len(wire), logical)
 
 	var out bytes.Buffer
-	if err := handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, 1<<20); err == nil {
+	if err := handleSYNCWithInput(context.Background(), req, bytes.NewReader(body.Bytes()), &out, realDeps(t, "/"), nil, syncLimits{maxBodyBytes: 1 << 20}); err == nil {
 		t.Fatal("frame declaring a payload past the cap was accepted")
 	}
 }
@@ -790,7 +793,7 @@ func TestHandleSYNCRejectsPathEscapingRoot(t *testing.T) {
 				t.Fatalf("frame empty manifest: %v", err)
 			}
 			var out bytes.Buffer
-			err = handleSYNCWithInput(context.Background(), req, &body, &out, deps, nil, defaultMaxSyncBodyBytes)
+			err = handleSYNCWithInput(context.Background(), req, &body, &out, deps, nil, syncLimits{maxBodyBytes: defaultMaxSyncBodyBytes})
 			if !tc.escape {
 				if err != nil || len(st.ListTransfers()) != 1 {
 					t.Fatalf("in-root path rejected: err=%v transfers=%d", err, len(st.ListTransfers()))
@@ -832,7 +835,7 @@ func TestHandleSYNCZeroDeltaWithEmptyFileCompletes(t *testing.T) {
 	deps := realDeps(t, "/")
 	var txferID string
 	var out bytes.Buffer
-	if err := handleSYNCWithInput(context.Background(), req, &body, &out, deps, func(id string) { txferID = id }, defaultMaxSyncBodyBytes); err != nil {
+	if err := handleSYNCWithInput(context.Background(), req, &body, &out, deps, func(id string) { txferID = id }, syncLimits{maxBodyBytes: defaultMaxSyncBodyBytes}); err != nil {
 		t.Fatalf("SYNC: %v", err)
 	}
 	got, ok := deps.GetTransfer(txferID)

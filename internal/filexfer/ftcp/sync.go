@@ -64,7 +64,7 @@ func handleSYNCCommand(_ context.Context, _ Request, _ io.Writer, _ Deps) error 
 	return protocolErr{code: "INTERNAL", message: "SYNC requires input reader, use handleSYNCWithInput"}
 }
 
-func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.Writer, deps Deps, onTransferCreated func(string), maxBodyBytes int64) error {
+func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.Writer, deps Deps, onTransferCreated func(string), limits syncLimits) error {
 	parsed, err := parseSYNCRequest(req)
 	if err != nil {
 		return err
@@ -81,11 +81,42 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 		return protocolErr{code: "UNPROCESSABLE", message: "sync requires a directory, not a file"}
 	}
 
+	// The walk starts now, when a slot is free, and runs while the old
+	// manifest arrives. Its entries wait in the walk's buffer until the
+	// request is verified, because nothing is written or recorded before
+	// then. Without a slot it starts once the request ends. Either way the
+	// buffer shrinks to streamCap after the request, and the slot is held
+	// until the handler drains the buffer below that.
+	streamCap := syncWalkStreamBytes
+	if limits.streamBufferBytes > 0 {
+		streamCap = limits.streamBufferBytes
+	}
+	if limits.walkBufferBytes > 0 {
+		streamCap = min(streamCap, limits.walkBufferBytes)
+	}
+	releaseSlot := func() {}
+	defer func() { releaseSlot() }()
+	var probe func(encoding.WalkResult) []byte
+	if parsed.CacheMap == "send" {
+		probe = func(result encoding.WalkResult) []byte {
+			if result.Entry.Type != encoding.EntryTypeFile {
+				return nil
+			}
+			return probeAndEncodePageCache(walkFullPath(root, &result))
+		}
+	}
+	var walk *syncWalk
+	if release, ok := limits.tryEarlyWalk(); ok {
+		releaseSlot = release
+		walk = startSyncWalk(ctx, deps, root, limits.walkBufferBytes, probe)
+		defer walk.stop()
+	}
+
 	// Read the framed old-manifest body from the input stream and parse it.
 	// The body is capped because the index built from it has to be held whole:
-	// the walk below consults it for every path on disk.
+	// every walked path is checked against it.
 	oldManifestReader := encoding.NewFramedBodyReader(requestBodySource(in), encoding.FramedBodyReaderOpts{
-		MaxLogicalBytes: maxBodyBytes,
+		MaxLogicalBytes: limits.maxBodyBytes,
 	})
 	// One decoded buffer serves the parser and the end check, so bytes after
 	// the manifest's terminator cannot hide in a second read-ahead buffer.
@@ -99,6 +130,12 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 	}
 	if err := completeRequest(in); err != nil {
 		return err
+	}
+	if walk == nil {
+		walk = startSyncWalk(ctx, deps, root, streamCap, probe)
+		defer walk.stop()
+	} else {
+		walk.stream(streamCap)
 	}
 
 	transferID, err := newManifestTransfer(deps, root, parsed.Directory, parsed.manifestHints, onTransferCreated)
@@ -118,70 +155,35 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 	e := newManifestEmitter(cw, deps, transferID, root, 1000)
 	defer e.close()
 
-	// restoreBatch accumulates {path, decoded snapshot} pairs from the
-	// walk when cache-map=recv is set. After the walk completes the
-	// whole slice is handed to a server-side producer goroutine so the
-	// SYNC handler never blocks on the bounded restore-pool channel.
-	var restoreBatch []pagecache.TouchEntry
-
-	// acks holds the F entries the client's old manifest agrees with and
-	// will therefore not re-fetch. After the walk they are acknowledged so
-	// the transfer's Done count tracks the deltas the client will ACK.
-	var acks []AckEntry
+	se := syncEmitter{e: e, cacheMap: parsed.CacheMap, pathIndex: pathIndex}
 
 	if err := e.start(parsed.manifestHints); err != nil {
 		return manifestErr(err)
 	}
-	err = deps.WalkTree(root, func(result encoding.WalkResult) error {
-		entry := result.Entry
-		// Mark in pathIndex that this path still exists on disk.
-		matched, isMatch := pathIndex[xxh3.Hash128([]byte(entry.Path))]
-		if isMatch {
-			matched.seen = true
-		}
-
-		// This mirrors the client's entryMatcher check for regular
-		// files: identical size, mtime, and mode mean the client already
-		// has the file and will skip it.
-		if entry.Type == encoding.EntryTypeFile && isMatch &&
-			matched.size == entry.Size && matched.mtime == entry.Mtime && matched.mode == entry.Mode {
-			acks = append(acks, AckEntry{TxferID: transferID, FileID: e.nextID, AckBytes: entry.Size})
-		}
-
-		// Attach pc:<hex> per the echo-vs-probe rule when a cache map was
-		// requested. Only F entries carry residency.
-		if entry.Type == encoding.EntryTypeFile && parsed.CacheMap != "none" {
-			fullPath := result.FullPath
-			if fullPath == "" {
-				fullPath = filepath.Clean(filepath.Join(root, entry.Path))
+	var batch []encoding.ManifestEntry
+	for {
+		batch, err = walk.take(batch)
+		if err != nil {
+			if errors.Is(err, errSyncWalkPanicked) {
+				return err
 			}
-			switch parsed.CacheMap {
-			case "send":
-				if blob := probeAndEncodePageCache(fullPath); len(blob) > 0 {
-					entry.PageCache = blob
-				}
-			case "recv":
-				if isMatch && matched.size == entry.Size && len(matched.pcBlob) > 0 {
-					// Echo client's snapshot on the response and remember
-					// the {path, decoded entry} pair so a producer
-					// goroutine can drain the batch into the worker pool
-					// after the walk finishes.
-					entry.PageCache = matched.pcBlob
-					ce := &pagecache.CacheEntry{}
-					if err := encoding.DecodePageCacheEntry(matched.pcBlob, ce); err == nil && !ce.Empty() {
-						restoreBatch = append(restoreBatch, pagecache.TouchEntry{Path: fullPath, Entry: ce})
-					}
-				} else if blob := probeAndEncodePageCache(fullPath); len(blob) > 0 {
-					// New-on-disk file (or size drift); attach the server's
-					// current view so the client can replay it.
-					entry.PageCache = blob
-				}
+			return manifestErr(err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for i := range batch {
+			if err := se.emit(batch[i]); err != nil {
+				return manifestErr(err)
 			}
 		}
-		return e.emit(entry)
-	})
-	if err != nil {
-		return manifestErr(err)
+		// Release the slot only after emitting the batch: a chunk filled
+		// before the request ended can hold far more than streamCap, and a
+		// client that stops reading mid-batch keeps it pinned.
+		if walk.buffered() <= streamCap {
+			releaseSlot()
+			releaseSlot = func() {}
+		}
 	}
 
 	// Emit RM lines for old paths no longer on disk.
@@ -204,14 +206,14 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 		}
 		return protocolErr{code: "INTERNAL", message: "flush manifest frames: " + err.Error()}
 	}
-	if len(restoreBatch) > 0 {
-		deps.EnqueueCacheRestoreBatch(transferID, restoreBatch)
+	if len(se.restore) > 0 {
+		deps.EnqueueCacheRestoreBatch(transferID, se.restore)
 	}
 	// Drain the file-state goroutine before auto-acking so the slots
 	// the acks index into have been populated with their FileSize.
 	e.close()
-	if len(acks) > 0 {
-		deps.AcknowledgeTransferFiles(acks)
+	if len(se.acks) > 0 {
+		deps.AcknowledgeTransferFiles(se.acks)
 	}
 	deps.ClipTransfer(transferID)
 	// Zero-delta SYNC: Done == NumFiles right now, so this fires the
@@ -221,6 +223,66 @@ func handleSYNCWithInput(ctx context.Context, req Request, in io.Reader, out io.
 	deps.MaybeLogTransferComplete(transferID)
 	keep = true
 	return nil
+}
+
+// syncEmitter compares each walked entry with the client's old manifest
+// and emits it.
+type syncEmitter struct {
+	e         *manifestEmitter
+	cacheMap  string
+	pathIndex map[xxh3.Uint128]*oldEntry
+	// restore accumulates {path, decoded snapshot} pairs when
+	// cache-map=recv is set. After the walk the whole slice is handed to a
+	// server-side producer goroutine, so the handler never blocks on the
+	// bounded restore-pool channel.
+	restore []pagecache.TouchEntry
+	// acks holds the F entries the client's old manifest agrees with and
+	// will therefore not re-fetch. After the walk they are acknowledged so
+	// the transfer's Done count tracks the deltas the client will ACK.
+	acks []AckEntry
+}
+
+func (s *syncEmitter) emit(entry encoding.ManifestEntry) error {
+	// Mark in pathIndex that this path still exists on disk.
+	matched, isMatch := s.pathIndex[xxh3.Hash128([]byte(entry.Path))]
+	if isMatch {
+		matched.seen = true
+	}
+
+	// This mirrors the client's entryMatcher check for regular files:
+	// identical size, mtime, and mode mean the client already has the file
+	// and will skip it.
+	if entry.Type == encoding.EntryTypeFile && isMatch &&
+		matched.size == entry.Size && matched.mtime == entry.Mtime && matched.mode == entry.Mode {
+		s.acks = append(s.acks, AckEntry{TxferID: s.e.transferID, FileID: s.e.nextID, AckBytes: entry.Size})
+	}
+
+	// With cache-map=recv, echo the client's snapshot of an unchanged file
+	// and probe the rest. The walk already probed for cache-map=send. Only
+	// F entries carry residency.
+	if entry.Type == encoding.EntryTypeFile && s.cacheMap == "recv" {
+		fullPath := filepath.Clean(filepath.Join(s.e.root, entry.Path))
+		if isMatch && matched.size == entry.Size && len(matched.pcBlob) > 0 {
+			entry.PageCache = matched.pcBlob
+			ce := &pagecache.CacheEntry{}
+			if err := encoding.DecodePageCacheEntry(matched.pcBlob, ce); err == nil && !ce.Empty() {
+				s.restore = append(s.restore, pagecache.TouchEntry{Path: fullPath, Entry: ce})
+			}
+		} else if blob := probeAndEncodePageCache(fullPath); len(blob) > 0 {
+			// New-on-disk file (or size drift); attach the server's current
+			// view so the client can replay it.
+			entry.PageCache = blob
+		}
+	}
+	return s.e.emit(entry)
+}
+
+// walkFullPath is the absolute path of a walked entry.
+func walkFullPath(root string, result *encoding.WalkResult) string {
+	if result.FullPath != "" {
+		return result.FullPath
+	}
+	return filepath.Clean(filepath.Join(root, result.Entry.Path))
 }
 
 // probeAndEncodePageCache loads the kernel residency for path and encodes

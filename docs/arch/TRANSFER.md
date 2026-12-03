@@ -135,7 +135,7 @@ sequenceDiagram
     C->>S: PROBE discovery + parallel throughput
     S-->>C: Capabilities + probe payloads
     C->>S: SYNC mode=fast + old FM/1 manifest body
-    Note right of S: Parse old manifest<br/>Walk source tree<br/>Compare by path hash
+    Note right of S: Walk source tree while parsing old manifest<br/>Compare by path hash
     S-->>C: New FM/1 + RM lines
     Note over C: Classify same / new / stale / removed<br/>Remove local RM paths
     loop New and stale files only

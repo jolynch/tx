@@ -110,9 +110,19 @@ captures one limit snapshot, which stays attached to its encoded request bodies.
 A single SEND may request hundreds of MiB of file contents while its request body
 occupies only a few hundred bytes.
 
-SYNC remains one operation: the server indexes its prior manifest before walking
-the tree. Its separately advertised limit lets clients reject oversized input
-before transmitting it.
+SYNC remains one operation. The server starts walking the tree when the command
+line arrives and indexes the prior manifest while the walk runs. Walked entries
+wait in a buffer until the request ends: at its authenticated END, or at the
+body's terminal frame for a plaintext request. The buffer accounts up to 64 MiB
+of entries, and a full buffer pauses the walk. Only then does the server create
+the transfer and stream the response, comparing each entry against the index.
+Once the request ends, the buffer shrinks to 1 MiB. At most four SYNC walks per
+server hold more than that at once, from before their requests end until the
+response has emitted every entry above it; another SYNC walks after its request
+ends. So beyond those four, a client that stops reading the response pins about
+2 MiB of walk entries, plus at most one entry larger than that, apart from the
+prior manifest's index and the response writer's buffer. Its separately
+advertised limit lets clients reject oversized input before transmitting it.
 
 CLI checksum verification also retains its local 3 MiB soft latency target and
 1024-sample batch cap; advertised request limits may tighten these. Fresh
@@ -410,8 +420,9 @@ described below). The terminal frame (`next=0` with the cumulative
 
 The body's cumulative logical size is capped (1 GiB by default). Unlike the
 item bodies, this one cannot be consumed incrementally: the server must hold
-the whole prior manifest indexed before it can walk the tree, so the cap bounds
-that index. A body past the cap is rejected before its frames are decompressed.
+the whole prior manifest indexed before it can compare or emit any walked
+entry, so the cap bounds that index. A body past the cap is rejected before
+its frames are decompressed.
 
 The server hashes each path in the supplied manifest with xxh3-128 and
 indexes the entries by that hash. The actual path strings are discarded;
