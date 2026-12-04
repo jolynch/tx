@@ -115,9 +115,11 @@ Start at the [docs index](docs/README.md), then open only the reference needed:
   race-constrained test file without `-race`, so the check still runs in CI.
 - When you find a bug, performance idea, or test gap outside the current task,
   add it to [IDEAS.md](docs/IDEAS.md) instead of widening the change.
-- Never commit. Leave finished work staged (`git add`) for review; the
-  maintainer writes the commit. Do not amend, squash, or rewrite existing
-  commits unless asked.
+- Commit only when the maintainer asks, with their git identity and
+  signing and no AI attribution trailers. Otherwise leave finished work
+  staged (`git add`) for review. Do not amend, squash, rebase, or otherwise
+  rewrite existing commits unless the maintainer asks and then confirms
+  when you name the exact commits and what the rewrite will change.
 - Raw data-path syscalls live in `internal/sysio`. Opens and dials on the
   data path need a fault gate and a `//nolint:forbidigo` reason naming it.
   Sanctioned ungated calls must explain the exception in that reason.
@@ -199,6 +201,60 @@ go test -run TestRunCLI ./internal/cmd/filexfercli/
 go test -bench=. ./internal/bench/
 go run ./cmd/tx-bench local -s 256MiB -n 1
 ```
+
+## Dev team
+
+When the maintainer asks for a dev team, ask whether to run it **fast** or
+**efficient**, then run these roles. Each role after the spec is a
+fresh-context subagent that receives only the spec, the relevant file
+paths, and (for review) the diff, never the conversation transcript. A role
+that needs something missing from the spec reports it as a spec gap.
+Every role works in small, self-contained steps and keeps its progress on
+disk (the spec, a short status note, staged changes), so an interrupted
+role resumes from its last step instead of starting over.
+
+1. **Spec.** The orchestrating agent writes a specification: the problem,
+   the required behavior, its invariants and failure modes, the files and
+   packages involved, the tests that prove it, and what is out of scope.
+2. **Spec review.** A reviewer checks that a fresh implementer could build
+   it from the spec alone: missing context, ambiguity, untestable claims,
+   and conflicts with this guide. The orchestrator revises until none
+   remain. For a major change (a protocol, on-disk format, or hot-path
+   change, or one spanning several packages), the maintainer then reviews
+   the spec before implementation starts.
+3. **Implement.** An implementer builds the spec and runs the unit tests of
+   the packages it touched.
+4. **Verify.** A verifier writes tests from the spec before reading the
+   implementation, favoring more concise property-based tests (fuzz), then
+   runs them against it and tries to break it. A failing test is triaged
+   against the spec: either the implementation or the test is wrong.
+5. **Review.** Reviewers read the spec and the diff through three lenses:
+   - *Conciseness*: shorter, clearer code; no dead code or needless
+     abstraction.
+   - *Correctness*: matches the spec, and the code is correct (races,
+     error paths, limits, resource lifetimes).
+   - *Performance*: hot paths avoid allocation and use efficient
+     algorithms when practical, and hot-path changes are measured for
+     regressions.
+
+Reviewers and the verifier rank each finding: **P0** breaks correctness,
+safety, or the spec; **P1** is a real bug, missing test, or hot-path
+regression; **P2** is everything else. The implementer fixes findings,
+keeping its context, and the verifier and reviewers re-check only the new
+diff. Iterate until no P0 or P1 findings remain; list the P2s for the
+maintainer. If a P0 or P1 survives three rounds, or a fix reopens one,
+stop and bring it to the maintainer. Run the
+benchmark and long fuzz targets once, at the end, and only with the
+maintainer's go-ahead (see Testing).
+
+- **Fast**: at most 4 concurrent agents. The verifier writes its tests
+  while the implementer works, independent packages may get their own
+  implementers, and one reviewer runs per lens.
+- **Efficient**: one subagent at a time, and a single reviewer covers all
+  three lenses.
+- **Small changes** (one package, a few dozen lines, no protocol or
+  hot-path change) skip the spec review and the verifier: write a short
+  spec, implement, and run one review. Say when you take this path.
 
 ## Architecture
 
