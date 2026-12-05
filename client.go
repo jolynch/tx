@@ -665,8 +665,16 @@ type GetManifestResponse struct {
 }
 
 type SyncManifestRequest struct {
-	Directory   string
+	Directory string
+	// OldManifest is the client's prior manifest. Its header fields always
+	// go in the request; its entries go too unless OldEntries is set.
 	OldManifest *Manifest
+	// OldEntries, when set, produces the prior manifest's entries in
+	// increasing ID order, in place of OldManifest.Entries. Each entry goes
+	// into the request body as it is yielded, so a walk of the destination
+	// runs while the server walks the source. yield returns an error once
+	// the request has failed; OldEntries should then return it.
+	OldEntries  func(yield func(ManifestEntry) error) error
 	Mode        string
 	LinkMbps    int64
 	Concurrency int
@@ -687,6 +695,9 @@ type SyncManifestRequest struct {
 type SyncManifestResponse struct {
 	Manifest     *Manifest
 	RemovedPaths []string
+	// OldManifest is the prior manifest the request sent: the request's
+	// OldManifest, or its header with the entries OldEntries yielded.
+	OldManifest *Manifest
 }
 
 type FetchFileTarget struct {
@@ -3231,104 +3242,6 @@ func (c *Client) acquireLineReader(r io.Reader) *bufio.Reader {
 func (c *Client) releaseLineReader(br *bufio.Reader) {
 	br.Reset(nil) // release reference to the underlying reader
 	c.lineReaderPool.Put(br)
-}
-
-func marshalManifest(manifest *Manifest) ([]byte, error) {
-	if manifest == nil {
-		return nil, errors.New("nil manifest")
-	}
-	if strings.TrimSpace(manifest.TransferID) == "" {
-		return nil, errors.New("manifest transfer id is required")
-	}
-	entries := append([]ManifestEntry(nil), manifest.Entries...)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-	mode := strings.ToLower(strings.TrimSpace(manifest.Mode))
-	if mode != LoadStrategyFast && mode != LoadStrategyGentle {
-		return nil, errors.New("manifest mode must be fast or gentle")
-	}
-	if manifest.LinkMbps < 0 {
-		return nil, errors.New("manifest link mbps must be >= 0")
-	}
-	if manifest.Concurrency <= 0 {
-		return nil, errors.New("manifest concurrency must be > 0")
-	}
-	var b strings.Builder
-	hdr := intencoding.FormatManifestHeader(intencoding.ManifestHeader{
-		TransferID:  manifest.TransferID,
-		Mode:        mode,
-		LinkMbps:    manifest.LinkMbps,
-		Concurrency: manifest.Concurrency,
-		DeadlineMS:  manifest.DeadlineMS,
-	})
-	b.WriteString(hdr)
-	b.WriteByte('\n')
-	prevPath := ""
-	prevMtime := ""
-	if strings.TrimSpace(manifest.Root) == "" {
-		return nil, errors.New("manifest root is required")
-	}
-	rootEntry := ManifestEntry{
-		Type:       intencoding.EntryTypeDir,
-		ID:         intencoding.RootFileID,
-		Size:       0,
-		Mtime:      0,
-		Mode:       0o755,
-		Path:       filepath.Clean(manifest.Root),
-		LinkTarget: -1,
-	}
-	if manifest.rootEntry.Path != "" {
-		rootEntry = manifest.rootEntry
-		rootEntry.Type = intencoding.EntryTypeDir
-		rootEntry.ID = intencoding.RootFileID
-		rootEntry.Size = 0
-		rootEntry.Path = filepath.Clean(rootEntry.Path)
-		rootEntry.LinkTarget = -1
-	}
-	line, nextPath, nextMtime, err := intencoding.MarshalManifestEntry(intencoding.ManifestEntry{
-		Type:       rootEntry.Type,
-		ID:         rootEntry.ID,
-		Size:       rootEntry.Size,
-		Mtime:      rootEntry.Mtime,
-		Mode:       rootEntry.Mode,
-		Path:       rootEntry.Path,
-		LinkTarget: rootEntry.LinkTarget,
-	}, prevPath, prevMtime)
-	if err != nil {
-		return nil, err
-	}
-	b.WriteString(line)
-	b.WriteByte('\n')
-	prevPath = nextPath
-	prevMtime = nextMtime
-	seenIDs := map[uint64]struct{}{intencoding.RootFileID: {}}
-	for i, entry := range entries {
-		if _, exists := seenIDs[entry.ID]; exists {
-			return nil, fmt.Errorf("duplicate manifest id: %d", entry.ID)
-		}
-		seenIDs[entry.ID] = struct{}{}
-		if i > 0 && entry.ID <= entries[i-1].ID {
-			return nil, fmt.Errorf("manifest ids must be increasing: prev=%d curr=%d", entries[i-1].ID, entry.ID)
-		}
-		line, nextPath, nextMtime, err := intencoding.MarshalManifestEntry(intencoding.ManifestEntry{
-			Type:       entry.Type,
-			ID:         entry.ID,
-			Size:       entry.Size,
-			Mtime:      entry.Mtime,
-			Mode:       entry.Mode,
-			Path:       entry.Path,
-			LinkTarget: entry.LinkTarget,
-			LinkPath:   entry.LinkPath,
-			PageCache:  entry.PageCache,
-		}, prevPath, prevMtime)
-		if err != nil {
-			return nil, err
-		}
-		b.WriteString(line)
-		b.WriteByte('\n')
-		prevPath = nextPath
-		prevMtime = nextMtime
-	}
-	return []byte(b.String()), nil
 }
 
 func resolveManifestEntryPath(manifest *Manifest, fileID uint64) (ManifestEntry, string, error) {

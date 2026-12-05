@@ -113,16 +113,21 @@ occupies only a few hundred bytes.
 SYNC remains one operation. The server starts walking the tree when the command
 line arrives and indexes the prior manifest while the walk runs. Walked entries
 wait in a buffer until the request ends: at its authenticated END, or at the
-body's terminal frame for a plaintext request. The buffer accounts up to 64 MiB
-of entries, and a full buffer pauses the walk. Only then does the server create
-the transfer and stream the response, comparing each entry against the index.
-Once the request ends, the buffer shrinks to 1 MiB. At most four SYNC walks per
-server hold more than that at once, from before their requests end until the
-response has emitted every entry above it; another SYNC walks after its request
-ends. So beyond those four, a client that stops reading the response pins about
-2 MiB of walk entries, plus at most one entry larger than that, apart from the
-prior manifest's index and the response writer's buffer. Its separately
-advertised limit lets clients reject oversized input before transmitting it.
+body's terminal frame for a plaintext request. The buffer accounts up to 128
+MiB, about 1.4M entries in a compact form, and a full buffer pauses the walk.
+Only then does the server create the transfer and stream the response, comparing
+each entry against the index. Once the request ends, the buffer shrinks to 1
+MiB. At most four SYNC walks per server hold more than that at once, from before
+their requests end until the response has emitted every entry above it; another
+SYNC walks after its request ends. So beyond those four, a client that stops
+reading the response pins about 2 MiB of walk entries, plus at most one entry
+larger than that, apart from the prior manifest's index and the response
+writer's buffer. Its separately advertised limit lets a client refuse a prior
+manifest it holds in memory before transmitting it; a client that streams its
+prior manifest from a walk counts the bytes as it sends and abandons the request
+at the limit. A streamed body also waits on the client's walk, so a pause in
+that walk longer than the server's idle timeout (60s by default) fails the
+request.
 
 CLI checksum verification also retains its local 3 MiB soft latency target and
 1024-sample batch cap; advertised request limits may tighten these. Fresh

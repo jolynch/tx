@@ -494,7 +494,7 @@ func TestServeSYNCStalledReaderSlots(t *testing.T) {
 		bodies = append(bodies, body[len(body)/2:])
 	}
 	waitStable(t, "the early walks", yielded.Load)
-	if full := int64(maxEarlySyncWalks) * (stallEarlyBytes/fixedEntryBytes - 1); yielded.Load() < full {
+	if full := int64(maxEarlySyncWalks) * (stallEarlyBytes*syncWalkChunk/fixedChunkBytes - syncWalkChunk); yielded.Load() < full {
 		t.Fatalf("early walks buffered %d entries, want at least %d", yielded.Load(), full)
 	}
 	// End every request and read nothing.

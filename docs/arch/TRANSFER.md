@@ -125,16 +125,18 @@ finish sooner.
 
 A fast sync is the convergence path when the destination already has state. The
 client sends what it believes about the old tree; the server streams a fresh
-manifest plus removals; the client downloads only the delta.
+manifest plus removals; the client downloads only the delta. When the client
+walks its destination, it writes each entry into the SYNC body as the walk
+produces it, so the two walks run at the same time.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant S as Server
-    Note over C: Scan destination or load saved manifest
     C->>S: PROBE discovery + parallel throughput
     S-->>C: Capabilities + probe payloads
     C->>S: SYNC mode=fast + old FM/1 manifest body
+    Note over C: Walk destination into the body,<br/>or send the saved manifest
     Note right of S: Walk source tree while parsing old manifest<br/>Compare by path hash
     S-->>C: New FM/1 + RM lines
     Note over C: Classify same / new / stale / removed<br/>Remove local RM paths

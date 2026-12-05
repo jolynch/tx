@@ -547,8 +547,8 @@ func (s *stalledSYNC) fillEarly(t *testing.T) int64 {
 	s.send(t, len(s.body)/2)
 	waitStable(t, "the early walk", s.walker.yielded.Load)
 	y := s.walker.yielded.Load()
-	if y*fixedEntryBytes < s.early-fixedEntryBytes {
-		t.Fatalf("early walk stopped at %d entries, %d bytes of a %d-byte buffer", y, y*fixedEntryBytes, s.early)
+	if got := y * fixedChunkBytes / syncWalkChunk; got < s.early-fixedChunkBytes {
+		t.Fatalf("early walk stopped at %d entries, about %d bytes of a %d-byte buffer", y, got, s.early)
 	}
 	return y
 }
@@ -831,10 +831,7 @@ func FuzzSyncWalkHandoff(f *testing.F) {
 						return err
 					}
 					w.mu.Lock()
-					held := len(w.cur)
-					for _, c := range w.full {
-						held += len(c.entries)
-					}
+					held := w.heldEntriesLocked()
 					if w.bytes > limit && held > 1 && overCap.Load() == nil {
 						overCap.Store(fmt.Sprintf("entry %d: buffer holds %d entries in %d bytes, cap %d (stream set %d)", i+1, held, w.bytes, limit, lowered.Load()))
 					}
@@ -859,10 +856,7 @@ func FuzzSyncWalkHandoff(f *testing.F) {
 			deadline := time.Now().Add(50 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				w.mu.Lock()
-				next := pulled + len(w.cur)
-				for _, c := range w.full {
-					next += len(c.entries)
-				}
+				next := pulled + w.heldEntriesLocked()
 				parked := w.done
 				if next < len(paths) && next != failAt {
 					e := encoding.ManifestEntry{Path: paths[next]}
@@ -911,10 +905,7 @@ func FuzzSyncWalkHandoff(f *testing.F) {
 					floor = w.buffered()
 				case lowered.Load() >= 0:
 					w.mu.Lock()
-					held := len(w.cur)
-					for _, c := range w.full {
-						held += len(c.entries)
-					}
+					held := w.heldEntriesLocked()
 					grew := w.bytes > floor && w.bytes > int64(streamCap) && held > 1
 					size := w.bytes
 					w.mu.Unlock()

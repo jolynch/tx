@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -214,18 +215,16 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		if stopOnSyncFailure() {
 			return 1
 		}
-		// Build the oldManifest we hand to SyncManifest. End-of-copy callers
-		// pass the saved server manifest explicitly for round 0; otherwise we
-		// scan the local target dir to see what's already on disk.
-		var oldManifest *tx.Manifest
+		// The prior manifest we hand to SyncManifest. End-of-copy callers
+		// pass the saved server manifest explicitly for round 0; otherwise
+		// SYNC walks the local target dir while it sends, so this walk runs
+		// alongside the server's.
+		oldManifest := manifestHeaderOf(serverManifest)
+		var oldEntries func(yield func(tx.ManifestEntry) error) error
 		if round == 0 && cfg.initialOldManifest != nil {
 			oldManifest = cfg.initialOldManifest
 		} else {
-			oldManifest, err = scanLocalDirWith(cfg.walk, ps.TargetDir, serverManifest)
-			if err != nil {
-				fmt.Fprintf(stderr, "scan local directory failed: %v\n", err)
-				return 1
-			}
+			oldEntries = localDirEntries(cfg.walk, ps.TargetDir)
 		}
 
 		// Probe link bandwidth.
@@ -252,6 +251,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		syncResp, err := client.SyncManifest(context.Background(), tx.SyncManifestRequest{
 			Directory:   syncSourceDir,
 			OldManifest: oldManifest,
+			OldEntries:  oldEntries,
 			Mode:        loadStrategy,
 			LinkMbps:    probeResult.LinkMbps,
 			Concurrency: probeResult.SuggestedConcurrency,
@@ -262,6 +262,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			return 1
 		}
 		newManifest := syncResp.Manifest
+		oldManifest = syncResp.OldManifest
 
 		// Compute delta: new, stale, unchanged, removed.
 		oldByPath := make(map[string]tx.ManifestEntry, len(oldManifest.Entries))
@@ -359,8 +360,12 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			fsync.WithFaults(cfg.auth.faults), fsync.WithMaxWorkers(tx.MaxSyncWorkers(probeResult, loadStrategy)))
 		roundWorker, roundStop, roundEntries = syncWorker, stopSync, mergedManifest.Entries
 
-		// Always delete removed files to converge.
+		// Always delete removed files to converge. The server lists them in
+		// no order; reverse lexical order removes a directory's entries
+		// before the directory, which os.Remove needs.
 		if !cfg.skipWrite {
+			slices.Sort(rmPaths)
+			slices.Reverse(rmPaths)
 			for _, rmPath := range rmPaths {
 				localPath := filepath.Join(outRoot, filepath.FromSlash(rmPath))
 				if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
