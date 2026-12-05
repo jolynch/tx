@@ -1,11 +1,12 @@
 # Documentation
 
-The docs are organized into four top-level sections:
+The docs are organized into five top-level sections:
 
 - [Architecture](./arch/OVERVIEW.md): system design, data flow, performance model, and integrity verification
 - [Public Interface](./pub/CLI.md): CLI usage, flags, and operator-facing workflows
 - [FTCP Protocol](./ftcp/OVERVIEW.md): wire protocol, manifest format, and frame format
 - [Benchmarking](./bench/OVERVIEW.md): `tx-bench` two-host benchmark harness (spec)
+- [Development](./dev/CODE.md): code map, package internals, and testing practice
 
 ## Architecture
 
@@ -32,6 +33,11 @@ The docs are organized into four top-level sections:
 - [CLI](./bench/CLI.md)
 - [Dataset](./bench/DATASET.md)
 - [Trace](./bench/TRACE.md)
+
+## Development
+
+- [Code map](./dev/CODE.md)
+- [Testing](./dev/TESTING.md)
 
 ## Ideas
 

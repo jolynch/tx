@@ -1,0 +1,313 @@
+# Code map
+
+Package ownership and the implementation rules behind the server, store,
+client, and CLI. [AGENTS.md](../../AGENTS.md) holds the short version every
+agent reads; this file holds the detail. Update it when layout, protocol, or
+package ownership changes.
+
+## Packages
+
+- Root package (`client.go`, `client_tcp.go`, `client_pool.go`): public
+  `tx.Client`, requests, responses, metrics, TCP transport, and the data and
+  control connection pools. `manifest_parse.go` parses FM/1 manifests as
+  they stream and hands each entry to `GetManifestRequest.OnEntry`;
+  `manifest_write.go` writes them a line at a time, which lets
+  `SyncManifestRequest.OldEntries` stream a destination walk into SYNC.
+- `cmd/tx`: binary entry point for `send` and `recv`.
+- `cmd/tx-bench`: the benchmark harness binary (`prep`, `remote send-tree`,
+  `remote recv-copy`, `local`, `report`, `suite`); see the tx-bench docs.
+- `internal/cmd/filexfercli`: recv-side copy/get/status orchestration, remote
+  transfers, resume/sync, and daemonless local copies. `precreate.go`
+  creates a fresh copy's empty files while the manifest streams.
+- `internal/cliflags`: shared flags, short/long aliases, repeatable strings,
+  and progress target resolution.
+- `internal/filexfer/ftcp`: server, parser, FTCP handlers, and `Deps` boundary.
+- `internal/filexfer/encoding`: FM/1 manifests, FX/1 frames (`body_frame.go`
+  provides `FramedBodyWriter`/`FramedBodyReader`, the generic framed-body
+  codec), codecs, formats, page-cache hints, and shared transfer types.
+- `internal/filexfer/store`: transfer state and TTL reaping; `interface.go`
+  holds the `Interface` contract consumers depend on.
+- `internal/filexfer/{policy,limit}`: adaptive compression and rate limiting.
+- `internal/benchio`: optional read-latency injection for the verification
+  microbenchmark; production readers pass through unchanged.
+- `internal/faults`: the fault-injection shims and catalog. A nil
+  `*Injector` (the default) returns every connection, reader, writer, and
+  syscall function unchanged. `ServerOptions.Faults`, `tx.WithFaults`, and
+  `fsync.WithFaults` take one; `tx` builds one from `TX_FAULTS_*`.
+  `pagecache.SetFaults` holds the page-cache package's injector process-wide.
+  Every injected duration is a beta distribution from `internal/stats`.
+  `Swarm` draws random fault sets, and the `PBT*` helpers serve the
+  pbt-faults property tests (`make pbt-faults`).
+- `internal/sysio`: the raw system calls of the data path. Each one the
+  fault catalog can fault sits behind its gate: those functions take the
+  injector first. `make lint` rejects
+  `syscall` and `golang.org/x/sys/unix` imports elsewhere, outside the
+  harnesses, and raw opens, pipes, syncs, and dials in the data-path packages
+  without a `//nolint:forbidigo` reason naming their gate or explaining an
+  ungated exception. Test files, fault shims, harnesses, signal setup, and
+  the events target writer are exempt from the import rule. The events
+  writer cannot import sysio because faults depends on events.
+- `internal/stats`: the beta distribution, its fits from a mean and a
+  percentile or from two percentiles, and its sampler.
+- `internal/memxfer`: whole transfers between a real server and client in one
+  process, with memfds for files on both sides, for fault-injection tests.
+  `Env.Restart` reruns both over the same state, and `Env.Verify` runs the
+  CLI's data verification (`filexfercli.VerifyCopy`) against the memfds.
+- `internal/bufpool`: size-bucketed reusable byte buffers for per-request I/O,
+  plus `Growing`, whose buffer tracks bytes actually received rather than a
+  size a peer declared.
+- `internal/aead`: the Noise handshake and record layer (`Session`,
+  `MessageWriter`, `MessageReader`, `FinishMessage`), credentials and the
+  typed allowlist, and age key decoding. flynn/noise runs only the handshake
+  and stays inside the package; the record layer owns its AEAD, nonce counter,
+  and REKEY, and allocates nothing per record.
+- `internal/idset`: a set of file IDs, a bitset for dense IDs that falls back
+  to a sorted slice for sparse ones. Failure paths (`fsync.SyncWorker.Failed`,
+  verify mismatches) keep IDs rather than a path per file; look paths up in
+  the manifest when marking or reporting.
+- `internal/{pagecache,fsync,sampler,utils,metrics}`:
+  cache restore, fsync batching, sampling, network/string helpers, and metrics.
+  The fsync batcher feeds a pool of `fdatasync` workers that starts at 4 and
+  grows by one each time the queue head waits 1 ms for a worker, up to
+  `tx.MaxSyncWorkers` (256 fast, the gentle budget gentle); it never blocks
+  the data path, and stop waits for every worker.
+- `internal/events`: the nil-safe event `Sink`, its JSON-lines encoding, and
+  the `events` progress-target writer. `internal/txstats` writes `--stats`.
+- `internal/bench`: Go microbenchmarks only (tests). `internal/bench/dataset`
+  generates, imports, and verifies datasets and sets page-cache state;
+  `internal/bench/harness` supervises forked tx processes for each tx-bench
+  command, and `suite` defines the published workloads (bump a kind's
+  revision constant when the harness changes how that kind measures);
+  `internal/bench/report` owns the metrics schema, the report, and trace
+  analysis.
+- The [docs index](../README.md) links the authoritative design,
+  wire-format, and CLI references.
+
+## Hot-path buffers
+
+Pools to reuse before allocating per record, frame, file, item, or command:
+
+- `internal/bufpool`: size-bucketed byte buffers (4 KiB to 64 MiB, with
+  64 KiB, 128 KiB, and 256 KiB the common I/O sizes, and `FrameBucket`,
+  4 MiB + 64 KiB, for a compressed 4 MiB frame). `Get`/`Put` pool a
+  `*[]byte` and allocate nothing; `Put` each pointer exactly once, after
+  its last use. `Growing` sizes a buffer by bytes actually received.
+- `internal/aead`: takes its record buffers from `bufpool` (`Get`/`Put`)
+  and clears any plaintext in them before `Put`.
+- `internal/filexfer/encoding/codec.go`: pooled zstd encoders and decoders
+  and lz4 readers. `frame_codec.go`: pooled lz4 and zstd data-frame
+  encoders, one pool per codec and concurrency, which
+  `AppendCompressedFrame` draws from; `frame_width.go` chooses each
+  frame's concurrency under a GOMAXPROCS core budget.
+- `internal/filexfer/ftcp`: `sendOutputBufferPool` (`send_output.go`) and
+  `sendChainsPool` (`send_chain.go`).
+- `Client`: `acquireLineReader` and `acquireScratchBuffer`.
+
+Reuse `bufpool` before adding a pool; a new one stores pointers
+(`*[]byte`), not slices, so `Put` does not allocate. Watch for hidden
+allocations: closures that capture variables, method
+values, and values converted to interfaces escape to the heap. Lock in a
+zero-allocation path with a test, as `TestRecordPathDoesNotAllocate` does,
+or with `b.ReportAllocs()` in its benchmark.
+
+## Protocol
+
+FTCP is a line protocol documented in the
+[protocol reference](../ftcp/OVERVIEW.md):
+
+```text
+VERB args...\r\n -> optional framed body -> OK [msg]\r\n | ERR <code> <msg>\r\n
+PROBE -> TXFER (FM/1 manifest) -> SEND (FX/1 frames) -> ACK -> STATUS
+```
+
+- **Any body that grows with the transfer is framed.** Command lines carry
+  headers only, so their length never depends on how many files a request
+  covers. `SEND`/`ACK`/`CXSUM` send their per-file item lists as FX/1 request
+  bodies; `TXFER`/`SYNC` and the `STATUS` list use framed response bodies. A
+  request body is always read in full before any response byte is written,
+  which is what keeps the exchange from deadlocking against itself.
+- PROBE advertises `target-request-bytes` (8 MiB), `max-request-bytes`
+  (64 MiB), and `max-sync-request-bytes` (configured; 1 GiB default). These
+  limit decoded request metadata, independently of file-content window/batch
+  work budgets and ordinary 4 MiB transport frames. Clients use those defaults
+  without a probe and split SEND/ACK and CLI checksum batches accordingly.
+- SEND/ACK/CXSUM verify a bounded decoded body, then parse and validate once
+  into compact ordered records. The body is released before records are applied;
+  temporary per-item maps are not retained. Record storage is additional to the
+  payload budget, with no independent item-count cap. ACK validation precedes
+  application within each request; separate requests are not atomic.
+- Per-frame wire and logical caps are unconditional, cumulative checks avoid
+  integer overflow, and zstd decoder window/memory limits bound internal
+  allocations. Premature frame EOF is an error, never successful completion.
+  Payload limits exclude additional frame and decoder working buffers.
+- Paths/blobs are quoted or length-prefixed (`<len>:<bytes>`), and may not
+  contain `\n` or `\r` — readers split on `\n` before consulting the length
+  prefix, so encoders reject line breaks rather than emit an ambiguous stream.
+- Optional first-line `AUTH`: `AUTH key noise-v1` discovers the server's age key
+  (the bare legacy `AUTH key` gets an upgrade message);
+  `AUTH noise-v1 <token|age> <cipher> <tag>` starts a Noise `IK` (age) or
+  `IKpsk0` (token) handshake, so the server proves its key and the client its
+  own key, and token mode also proves the token. The client's first record is
+  `FINISH`, and nothing is dispatched before it verifies. After that, each
+  command and response is one Noise message ending in an authenticated `END`
+  record, under one pair of cipher states for the connection's life. Every
+  server accepts AUTH; `RequireAuth` rejects plaintext, and allowlisted tokens
+  (`AllowedAuthTokens`) or client recipients (`AllowedClientRecipients`)
+  restrict who may authenticate.
+- Request and response completion is checked through the outermost parser
+  buffer: a request must reach its `END` before it changes state
+  (`completeRequest`), and a response before its connection is recycled
+  (`finishResponse`).
+- Connections are normally single-command. `PROBE keep-alive=auto` can grant
+  `keep-alive-ms`; the client then pools sessions, heartbeats at one quarter of
+  the window, checks pooled connections before reuse, and evicts dead ones.
+  Server idle timeout defaults to 60s (`0` disables keep-alive); every
+  command and request read, plaintext or authenticated, waits at most that
+  long (60s when disabled) for the peer's next bytes, from accept or
+  `FINISH`, so a client keeps idle connections only as heartbeated sessions.
+  Heartbeats do not count toward `--exit-after` activity. Client and server
+  sockets set `TCP_USER_TIMEOUT` to `ftcp.DeadPeerTimeout` (30s), so a peer
+  that is dead or stops reading that long fails the work on its connection,
+  to be retried.
+
+## Server and state
+
+`ftcp.Serve` dispatches parsed requests to handlers shaped like
+`(ctx, Request, io.Writer, Deps)`. `Deps` embeds `store.Interface` and adds the
+concerns that are not the store's business (`Root`,
+`EnqueueCacheRestoreBatch`, and `WalkTree`, the TXFER and SYNC walk);
+`runtimeDeps` embeds the store, so store methods are promoted rather than
+forwarded. Build it with
+`NewRuntimeDeps(st, WithRoot(...), WithPool(...))` — `WithWalker` replaces the
+filesystem walk for benchmarks — and the store is a required
+argument because there is no process-wide fallback. `Serve` creates and closes
+one when `ServerOptions.Deps` is nil, exactly as it does the restore pool.
+`ServerOptions.Events` (also handed to that store via `store.WithEvents`)
+turns on the event timeline: the store emits `transfer_start`/`transfer_done`
+and keeps each transfer's requested path; the server emits connection,
+command, file, window, and ACK events. A nil sink costs one nil check.
+
+- `TXFER` emits a directory or single-file manifest, then `ClipTransfer` seals
+  the file count.
+- `SEND` reads its item list from the framed request body, marks every item
+  Running, validates files through `Deps`, streams adaptively compressed FX/1
+  windows through a 64 KiB response buffer (sendfile for frames of at least
+  1 MiB), and records the window hashes for ACK checks before its OK or ERR
+  line.
+  `ACK` and `CXSUM` read the same bounded body shape through the shared
+  iterator.
+- `STATUS <tid>` returns one JSON status; bare `STATUS` returns a framed body of
+  one JSON object per line. Completed transfers remain listed until TTL expiry,
+  which counts from the transfer's last forward progress.
+- FM/1 front-codes paths/mtimes. FX/1 frames carry file ID, codec, offsets,
+  sizes, and checksum; zstd/lz4 decoders are pooled.
+- `CompressionPolicy` selects zstd, lz4, or identity per frame to maximize
+  logical throughput, using bounded background lz4/zstd samples and observed
+  frame costs. Upward comparisons stay in the background; bounded checks on
+  real frames let measured throughput select a cheaper codec. Its sampled
+  controller (`DecideSampled`) is the only entry point, with steady, check,
+  and validate phases; the policy sim drives it as SEND does.
+
+`Store` is a `sync.Map` of transfers with **no process-wide instance**:
+whoever runs a server owns one and closes it. Each transfer has an RWMutex
+over its state and separate mutexes for window hashes and for the map of
+multi-window files' adaptive compression chains (`policy.FileChain`). SEND
+resolves its windows' chains in one `FileCompressionChains` call per
+request: a window takes its file's chain only when another window precedes
+or follows it, and creates it only when another follows. Its decided frames
+then share the chain with the file's other windows through a hold that
+never blocks (`TryHold`), without the store's locks; a check has at
+most `policy.MaxCheckFrames` frames in its candidate codec in flight,
+claimed from the chain (`ClaimCheckFrame`) and returned when the check
+missed them. SEND applies its
+window hashes and its delivery-rate summary (`RecordTransferWindows`) under
+one lock acquisition per request; the summary becomes the completion log's
+`txfer-rate` line. A chain is dropped when its file is Done or Missing, and
+when the transfer is deleted or reaped. Per-file state is
+`Started -> Running -> Done` (or `Missing` for 404, which a later ACK of its
+bytes revives, since an `ENOENT` can be transient), and `StateCounts` keeps
+per-state totals current so status needs no scan.
+- **Hot paths are O(1) per file.** Per-request and per-file code uses
+  `GetTransferSummary` (scalars only), never `GetTransfer`, which copies every
+  per-file slice.
+- **Take the transfer lock once per request, not once per file.** Every
+  connection of a transfer shares its lock, so per-file acquisitions
+  serialize the whole copy. SEND marks its items Running and its directories
+  Done (`SetTransferFilesState`) and records their window hashes
+  (`SetTransferFileWindowHashes`) in one call each, and ACK applies a whole
+  request under one lock.
+- **No I/O under the transfer lock.** Format log lines under the lock and
+  write them after releasing it.
+
+`NewStore` owns a reap
+goroutine and **must be closed**. The TTL restarts only on forward progress
+(the manifest walk registers new entries or finishes, acknowledged bytes grow,
+a file is counted, a file state advances), never on reads or repeated
+requests. It does not refresh during a single SEND window or post-completion
+CXSUM verification. Expiry happens only in that goroutine, not lazily during
+reads; `WithTTL` shortens the window so tests can reach it.
+`store.Interface` is the consumer contract — methods on `*Store` outside it
+have no production caller and exist for the store's own tests or benchmarks.
+
+## Client
+
+`Client` is a config struct, not an interface. Principal mappings:
+
+| Method                                     | FTCP operation                       |
+|--------------------------------------------|--------------------------------------|
+| `GetManifest`                              | `TXFER`                              |
+| `GetFiles` / `AcknowledgeFileProgress`     | `SEND` / `ACK`                       |
+| `GetStatus` / `ListStatuses`               | `STATUS <tid>` / `STATUS`            |
+| `GetChecksum`, `ProbeLink`, `SyncManifest` | `CXSUM`, `PROBE`, `SYNC`             |
+| `StartFromManifest`                        | batched `SEND` + `ACK` orchestration |
+| `Close`, `MetricSnapshot`                  | pool release, metrics snapshot       |
+
+`VisitChecksumBatches` builds one bounded request at a time and owns each
+response reader until its synchronous consumer returns. Direct `GetChecksum`
+remains a single request. Encoded request bodies carry their captured maximum;
+SEND checks that budget before acquiring a connection.
+
+`client_auth.go` resolves credentials once per client (`resolveTCPAuthState`),
+discovers the server key once, and authenticates each dial
+(`dialAndAuthWithState`): token candidates in order with the last success
+first, `ERR BUSY` retried with backoff, at most 16 handshakes in flight. The
+session belongs to the connection (`noiseConn`). Without an identity the
+client generates one in-memory key pair. `WithContextDialer` supplies custom
+connections. `client_pool.go`
+keeps two TCP pools that never share connections, one for SEND/CXSUM and one
+for ACK/STATUS/TXFER/SYNC. With keep-alive, both open the concurrency
+(`WithConcurrency`, else the probe's suggestion) up front; without it they
+dial on demand. They lend the most recently used idle connection,
+and once per heartbeat interval scale down to peak use plus a quarter. Only the
+control pool grows past its size; a full data pool makes callers wait. Refills
+restore a pool only to the size it last scaled to, and the data pool's
+open-connection slots cap it at its size. `StartFromManifest` gives a transfer
+at most one SEND slot per data connection and splits batches and large files
+only into free slots, so its SENDs never wait for a connection. `tx recv copy`
+shares one client across its phases. Dials made because a pool had no idle
+connection increment `SyncConnectionCount`; without keep-alive, connections are
+single-use, and every request's dial increments it. Add counters in `internal/metrics`; exported `tx.ClientMetrics`
+aliases the snapshot type. `tx.ClientMetricCounters` is the shared counter set
+for `WithClientMetrics`. `tx.NewClientEventSink` and `tx.ClientEvent` make
+`WithEventSink` usable outside this module for the client event timeline
+(connections, requests, files, windows, ACKs, retries). `TransferStatus`
+mirrors STATUS JSON.
+
+## CLI
+
+- `tx send tree [--listen addr] [CHROOT]` starts the server. Listen defaults to
+  `127.0.0.1:3453`; chroot defaults to cwd.
+- `tx recv copy REMOTE_SRC DST` downloads directories with probe, manifest,
+  parallel SEND/ACK, optional verification, and resumable `.tx/` state.
+- `tx recv get REMOTE_SRC DST` downloads one file without probe or `.tx/` state.
+- Remote sources use `tx://[host:port]/abs/path`; omitted host uses the default.
+  `file://`, absolute, and relative local sources use daemonless
+  `copy_file_range`: no `.tx/`, fast mode only. New directory destinations are
+  staged then renamed; existing ones receive an in-place delta. Additions
+  proceed automatically; overwrite/removal prompts unless `-y`.
+- `tx recv status [REMOTE_HOST] [LOCAL_DST]` reads the local server manifest and
+  combines server/client progress. `--tid` is server-only; `--all` lists active
+  transfers. Host and destination have the defaults above and cwd respectively.
+- `--stats PATH` (send tree, recv copy, recv get) writes machine-readable
+  statistics, and `-f events` writes every event as JSON lines; tx-bench
+  drives both. SIGTERM stops `tx send tree` cleanly, flushing them.
