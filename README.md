@@ -1,6 +1,6 @@
 # tx performance history
 
-Latest: [33d7182](https://github.com/jolynch/tx/commit/33d71824445bc801c9b277f13b93cb897b2c2d00) (2026-12-04).
+Latest: [8dee167](https://github.com/jolynch/tx/commit/8dee16719feefed3255048334616e4fe9661a22d) (2026-12-05).
 
 One point per `main` merge: the median, with repeats as dots and min–max whiskers. Red and green lines mark sustained shifts. A dotted line means the machine changed. A changed benchmark starts a new series, so only its current definition is plotted.
 
@@ -8,9 +8,9 @@ One point per `main` merge: the median, with repeats as dots and min–max whisk
 
 | Commits | Worse | Better |
 |---|---|---|
-| [89c702a…fb9e1c0](https://github.com/jolynch/tx/compare/89c702ad1e5fe26163625d58a2a057331255aa52...fb9e1c0eecf516f76a44bfa60568ba613fec7f0b) | +6% [none/4cpu/4KiB](#transfer) core-s/GiB |  |
+| [89c702a…fb9e1c0](https://github.com/jolynch/tx/compare/89c702ad1e5fe26163625d58a2a057331255aa52...fb9e1c0eecf516f76a44bfa60568ba613fec7f0b) | -5% [none/4cpu/4KiB](#transfer) MiB/s<br>+5% [none/4cpu/4KiB](#transfer) core-s/GiB |  |
 | [8c3c2eb…89c702a](https://github.com/jolynch/tx/compare/8c3c2eb2b1fac83963b8ddcbd3f09607c0cd6901...89c702ad1e5fe26163625d58a2a057331255aa52) | -5% [none/4cpu/16KiB](#transfer) MiB/s<br>+5% [none/4cpu/16KiB](#transfer) core-s/GiB |  |
-| [2efad04…65f8b71](https://github.com/jolynch/tx/compare/2efad04fae5f6be4fadca355bb48605721f4c803...65f8b71d500fcab8834dbf35c2fd1ddf36a851db) |  | +106% [Small files](#end-to-end-copy-suites-throughput) MiB/s |
+| [2efad04…65f8b71](https://github.com/jolynch/tx/compare/2efad04fae5f6be4fadca355bb48605721f4c803...65f8b71d500fcab8834dbf35c2fd1ddf36a851db) |  | +101% [Small files](#end-to-end-copy-suites-throughput) MiB/s |
 | [ebbd9ce…2efad04](https://github.com/jolynch/tx/compare/ebbd9ce9372d365b6d27f6ba30dfb9a428d9fa67...2efad04fae5f6be4fadca355bb48605721f4c803) | +65% [Mixed files](#end-to-end-copy-suites-copy-and-verification-times) verify time | -50% [Small files](#end-to-end-copy-suites-copy-and-verification-times) copy time |
 | [e950e02…f3baa70](https://github.com/jolynch/tx/compare/e950e02191b33e21aea343138a4e22df4c6ceb0a...f3baa709d02e5dd64216f71138fd674a87df2375) |  | +141% [AppendCompressedFrame/zstd/auto](#ciphers-and-codecs) MiB/s<br>-81% [AppendCompressedFrame/zstd/auto](#ciphers-and-codecs) allocs/op<br>+81% [TransferInMemoryCompressedFew/zstd](#compressed-transfer) MiB/s<br>+1 more |
 | [b85f279…e950e02](https://github.com/jolynch/tx/compare/b85f279acae5f7268e10a2eb3a08603afee646c7...e950e02191b33e21aea343138a4e22df4c6ceb0a) |  | +45% [WrapDecompressedReader/zstd](#ciphers-and-codecs) MiB/s<br>+17% [TransferInMemoryCompressed/zstd/1MiB](#compressed-transfer) MiB/s<br>+16% [TransferInMemoryCompressed/zstd/16MiB](#compressed-transfer) MiB/s<br>+3 more |
@@ -23,10 +23,10 @@ Median and range across measured copies.
 
 | Workload | Throughput (MiB/s) | Copy time | Verification time | Most-used codec by frame count |
 | --- | --- | --- | --- | --- |
-| Compressible files | 64.2 (64.2–67.4) | 191 s (182–192) | 0.313 s (0.308–0.33) | none (64.1%) |
-| Large files | 2,993 (2,947–3,012) | 13.7 s (13.6–13.9) | 6.67 s (6.65–6.7) | none (100.0%) |
-| Mixed files | 1,764 (1,567–2,239) | 18.6 s (14.6–20.9) | 9.42 s (6.25–9.93) | none (100.0%) |
-| Small files | 701 (698–706) | 2.92 s (2.9–2.93) | 0.587 s (0.578–0.604) | none (100.0%) |
+| Compressible files | 65 (61.2–65.6) | 189 s (187–201) | 0.514 s (0.441–0.648) | none (66.4%) |
+| Large files | 2,951 (2,936–3,005) | 13.9 s (13.6–14) | 6.56 s (6.56–6.68) | none (100.0%) |
+| Mixed files | 1,577 (1,568–2,217) | 20.8 s (14.8–20.9) | 9.76 s (6.07–9.95) | none (100.0%) |
+| Small files | 605 (588–723) | 3.39 s (2.83–3.48) | 0.56 s (0.555–0.588) | none (100.0%) |
 
 ## End-to-End Copy Suites, throughput
 
@@ -35,7 +35,7 @@ Median and range across measured copies.
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 GOFLAGS= GOWORK=off go build -o ./tx ./cmd/tx
 GOFLAGS= GOWORK=off go build -o ./tx-bench ./cmd/tx-bench
 DATA=/path/on/the/drive/under/test  # remove the -dst trees between runs
@@ -74,7 +74,7 @@ Same commands as [End-to-End Copy Suites, throughput](#end-to-end-copy-suites-th
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # transfer
 TX_BENCH_THROUGHPUT_MIN_WALL=5s make bench-throughput THROUGHPUT_SIZE=256MiB THROUGHPUT_CPUS=4,16 THROUGHPUT_ENCRYPT=none,aes,chacha20
@@ -89,7 +89,7 @@ TX_BENCH_THROUGHPUT_MIN_WALL=5s make bench-throughput THROUGHPUT_SIZE=256MiB THR
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # cipher
 go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^Benchmark(Encrypt|Decrypt)Throughput$/^1MiB$/^(aesgcm|chacha20poly1305)$' ./internal/aead
@@ -110,7 +110,7 @@ go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkAppe
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # ack
 go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkServePlaintextACKBody$' ./internal/filexfer/ftcp
@@ -134,7 +134,7 @@ go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkSpli
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # handshake
 go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkHandshake$/^(token|age)$/^(aes|chacha20)$' ./internal/aead
@@ -149,7 +149,7 @@ go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkHand
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # frames
 go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkSendFramePayload$/^(zerocopy|buffered)$/^(4KiB|1MiB)$' ./internal/filexfer/ftcp
@@ -164,7 +164,7 @@ go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkSend
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # sync
 TX_BENCH_SYNC_FILES=524288 go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkSyncInMemory$' -timeout=25m0s ./internal/cmd/filexfercli
@@ -185,7 +185,7 @@ Commands for transfer-compressed were not recorded; see [Reproduce the workloads
 <details><summary>Commands</summary>
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 
 # verify
 TX_VERIFY_BYTES=268435456 TX_VERIFY_CONCURRENCY=4 TX_VERIFY_IO_DEPTH=4 TX_VERIFY_IO_LATENCY='' go test '-run=^$' -cpu=8 -benchmem -benchtime=1s -count=3 '-bench=^BenchmarkVerifyInMemory$/^(4KiB|1MiB|16MiB)$/^cpus=8$/^c=4$' ./internal/cmd/filexfercli
@@ -198,7 +198,7 @@ TX_VERIFY_BYTES=268435456 TX_VERIFY_CONCURRENCY=4 TX_VERIFY_IO_DEPTH=4 TX_VERIFY
 Print the commands from the measured checkout.
 
 ~~~bash
-git checkout 33d71824445bc801c9b277f13b93cb897b2c2d00
+git checkout 8dee16719feefed3255048334616e4fe9661a22d
 make bench-suite-commands BENCH_SUITE=full
 ~~~
 
