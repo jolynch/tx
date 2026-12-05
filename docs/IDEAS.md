@@ -6,6 +6,21 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Bugs
 
+- **A SYNC without a saved manifest has no transfer ID.** `runSync`'s
+  fallback `serverManifest` (`cli_sync.go`, used with `-s` and no saved
+  `.tx/` manifest) has no `TransferID` or `Root`, so every SYNC on that
+  path fails with "manifest transfer id is required".
+- **A plaintext client still writing a SYNC body sees a broken pipe.**
+  When the server refuses SYNC up front (UNPROCESSABLE for a missing
+  source), it closes without reading the body, so a client still writing
+  gets "broken pipe" instead of the server's error. Noise sessions drain
+  the request and report the error. A streamed walk widens the window.
+- **A stalled destination walk fails a streamed SYNC.** The client writes
+  its walk into the SYNC body, and `filepath.WalkDir` reads a whole
+  directory before yielding any of it, so a directory read longer than the
+  server's idle timeout ends the request with a broken pipe. Empty
+  non-terminal FX/1 frames, sent after the first data frame, could keep
+  the body alive, or the client could buffer the walk when it stalls.
 - **A walk holds each directory's whole listing.** `filepath.WalkDir`
   reads and sorts every directory before its first callback, so TXFER and
   SYNC walks hold a directory's full `ReadDir` result, outside the SYNC
@@ -224,9 +239,14 @@ instead of widening the current change; remove an entry when it ships.
   fetch ends, skipping queued entries, and drops entries when its queue is
   full. Draining into the data phase could create more files ahead of their
   data. Measure on `ssd-small`.
-- **Stream the manifest writes too.** `SaveManifest`, and SYNC's encoding of
-  the old manifest, marshal the whole manifest at once. Marshaling through
-  streaming writers would drop both full copies.
+- **Stream the manifest writes too.** `SaveManifest`, and SYNC's encoding
+  of a saved old manifest, marshal the whole manifest at once. Writing
+  through `manifestWriter`, as SYNC already does for a walked destination,
+  would drop both full copies.
+- **Classify SYNC entries as they arrive.** `runSync` sorts response
+  entries into new, stale, and unchanged after the whole response, which
+  takes a few percent of a converged 512Ki sync's tail. A
+  `SyncManifestRequest.OnEntry` hook would overlap it with parsing.
 
 - **A SEND frame's offset escapes to the heap.** `go build -gcflags=-m
   ./internal/filexfer/ftcp/` reports `moved to heap: frameOffset` in

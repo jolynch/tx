@@ -696,17 +696,26 @@ func (c *Client) getManifestTCP(ctx context.Context, request GetManifestRequest)
 
 func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestRequest) (_ SyncManifestResponse, err error) {
 	limit := c.currentRequestLimits().maxSync
-	// Marshal and preflight before dialing. SYNC is never split — the server
-	// indexes the prior manifest as a whole — so a manifest above the limit can
-	// only be refused. Checking here rather than mid-request also avoids
-	// leaving the server holding a SYNC command whose body never arrives.
-	oldManifestBytes, err := marshalManifest(request.OldManifest)
-	if err != nil {
-		return SyncManifestResponse{}, fmt.Errorf("marshal old manifest: %w", err)
-	}
-	if int64(len(oldManifestBytes)) > limit {
-		return SyncManifestResponse{}, fmt.Errorf(
-			"prior manifest is %d bytes, above the server's %d byte SYNC limit", len(oldManifestBytes), limit)
+	// SYNC is never split — the server indexes the prior manifest as a
+	// whole — so a manifest above the limit can only be refused. A manifest
+	// held in memory is marshaled and checked before dialing, so the server
+	// never sees a SYNC whose body cannot arrive. Streamed entries are
+	// counted as they are written; past the limit the request stops
+	// unfinished and its connection closes, which ends the server's side.
+	var oldManifestBytes []byte
+	if request.OldEntries != nil {
+		if err := validateManifestHeader(request.OldManifest); err != nil {
+			return SyncManifestResponse{}, fmt.Errorf("write old manifest: %w", err)
+		}
+	} else {
+		var err error
+		oldManifestBytes, err = marshalManifest(request.OldManifest)
+		if err != nil {
+			return SyncManifestResponse{}, fmt.Errorf("marshal old manifest: %w", err)
+		}
+		if int64(len(oldManifestBytes)) > limit {
+			return SyncManifestResponse{}, syncLimitErr(int64(len(oldManifestBytes)), limit)
+		}
 	}
 
 	conn, state, pool, err := c.acquireManagedTCPConn(ctx, poolControl)
@@ -748,26 +757,31 @@ func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestReques
 		_ = closeRequest()
 		return SyncManifestResponse{}, fmt.Errorf("send SYNC: %w", err)
 	}
+	// The command line starts the server's walk, so it goes out now rather
+	// than waiting in an encrypted session's record batch for the body.
+	if f, ok := requestDst.(interface{ Flush() error }); ok {
+		if err := f.Flush(); err != nil {
+			return SyncManifestResponse{}, fmt.Errorf("send SYNC: %w", err)
+		}
+	}
 
 	// Send the old manifest as an FX/1 + FXT/1 framed stream — mirrors TXFER's
 	// response framing so the server can validate the body chunk-by-chunk.
-	requestWriter := intencoding.NewFramedBodyWriter(requestDst, comp, intencoding.DefaultBodyChunkSize, intencoding.DefaultBodyFlushInterval)
-	if _, err := requestWriter.Write(oldManifestBytes); err != nil {
-		_ = closeRequest()
-		return SyncManifestResponse{}, fmt.Errorf("write old manifest: %w", err)
+	// Entries are written as they are produced. On any failure the request
+	// is left unfinished and the connection closes, so the server never sees
+	// a complete body.
+	// Small first frames let the server index a streamed manifest while the
+	// walk producing it runs.
+	requestWriter := intencoding.NewFramedBodyWriter(requestDst, comp, intencoding.DefaultBodyChunkSize, intencoding.DefaultBodyFlushInterval).RampFrom(intencoding.DefaultBodyRampBytes)
+	oldManifest, oldByID, err := writeSyncOldManifest(requestWriter, request, oldManifestBytes, limit)
+	if err != nil {
+		return SyncManifestResponse{}, err
 	}
 	if err := requestWriter.Close(); err != nil {
-		_ = closeRequest()
 		return SyncManifestResponse{}, fmt.Errorf("flush old manifest frames: %w", err)
 	}
 	if err := closeRequest(); err != nil {
 		return SyncManifestResponse{}, fmt.Errorf("finalize SYNC request stream: %w", err)
-	}
-
-	// Build ID→path index from the old manifest so we can resolve RM fileIDs.
-	oldByID := make(map[uint64]string, len(request.OldManifest.Entries))
-	for _, e := range request.OldManifest.Entries {
-		oldByID[e.ID] = e.Path
 	}
 
 	// Read response: framed FM/1 + interleaved RM lines, then verb OK.
@@ -837,7 +851,72 @@ func (c *Client) syncManifestTCP(ctx context.Context, request SyncManifestReques
 	return SyncManifestResponse{
 		Manifest:     manifest,
 		RemovedPaths: rmPaths,
+		OldManifest:  oldManifest,
 	}, nil
+}
+
+func syncLimitErr(size, limit int64) error {
+	return fmt.Errorf("prior manifest is %d bytes, above the server's %d byte SYNC limit", size, limit)
+}
+
+// writeSyncOldManifest writes request's prior manifest to w and returns it
+// with an index from file ID to path, for resolving RM lines. A manifest
+// held in memory arrives already marshaled as raw. Streamed entries are
+// written as they come and collected into a new manifest with the
+// request's header.
+func writeSyncOldManifest(w io.Writer, request SyncManifestRequest, raw []byte, limit int64) (*Manifest, map[uint64]string, error) {
+	if request.OldEntries == nil {
+		if _, err := w.Write(raw); err != nil {
+			return nil, nil, fmt.Errorf("write old manifest: %w", err)
+		}
+		old := request.OldManifest
+		oldByID := make(map[uint64]string, len(old.Entries))
+		for _, e := range old.Entries {
+			oldByID[e.ID] = e.Path
+		}
+		return old, oldByID, nil
+	}
+	old := &Manifest{
+		TransferID:  request.OldManifest.TransferID,
+		Root:        request.OldManifest.Root,
+		Mode:        request.OldManifest.Mode,
+		LinkMbps:    request.OldManifest.LinkMbps,
+		Concurrency: request.OldManifest.Concurrency,
+		DeadlineMS:  request.OldManifest.DeadlineMS,
+		rootEntry:   request.OldManifest.rootEntry,
+	}
+	mw := newManifestWriter(w, limit)
+	wrap := func(err error) error {
+		if errors.Is(err, errManifestTooLarge) {
+			return fmt.Errorf("prior manifest passed the server's %d byte SYNC limit after %d entries", limit, len(old.Entries))
+		}
+		return fmt.Errorf("write old manifest: %w", err)
+	}
+	if err := mw.header(request.OldManifest); err != nil {
+		return nil, nil, wrap(err)
+	}
+	oldByID := make(map[uint64]string)
+	var writeErr error
+	err := request.OldEntries(func(e ManifestEntry) error {
+		if writeErr != nil {
+			return writeErr
+		}
+		if err := mw.entry(e); err != nil {
+			writeErr = wrap(err)
+			return writeErr
+		}
+		old.Entries = append(old.Entries, e)
+		oldByID[e.ID] = e.Path
+		return nil
+	})
+	if writeErr != nil {
+		return nil, nil, writeErr
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("produce old manifest: %w", err)
+	}
+	old.Size() // warm the size cache, as a scan does
+	return old, oldByID, nil
 }
 
 // fetchFileBatchTCP builds the request body for targets and issues one SEND.

@@ -15,8 +15,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 
+	"github.com/jolynch/tx/internal/bufpool"
 	"github.com/jolynch/tx/internal/filexfer/encoding"
 	"github.com/jolynch/tx/internal/filexfer/store"
 	"github.com/jolynch/tx/internal/pagecache"
@@ -24,14 +26,65 @@ import (
 
 // fixedChunkBytes is the accounted size of a full chunk of fixedWalker
 // entries.
-var fixedChunkBytes = syncWalkChunk * fixedEntryBytes
+var fixedChunkBytes = uniformChunkBytes(len("f000000000"))
 
-// chunkRef is a weak reference to a chunk's backing array, which tells
-// whether anything still holds it after a GC.
-type chunkRef = weak.Pointer[encoding.ManifestEntry]
+// uniformChunkBytes is the accounted size of a full chunk of entries that
+// each carry b bytes: every record, and every block the chunk fills, whole.
+func uniformChunkBytes(b int) int64 {
+	chunk := int64(syncWalkChunk)
+	var blocks int64
+	switch {
+	case b == 0:
+	case b > syncWalkBlockBytes:
+		blocks = chunk * syncWalkBlockFor(b)
+	default:
+		perBlock := int64(syncWalkBlockBytes / b)
+		blocks = (chunk + perBlock - 1) / perBlock * syncWalkBlockBytes
+	}
+	return chunk*syncWalkEntryOverhead + blocks
+}
 
-func refChunk(c []encoding.ManifestEntry) chunkRef {
-	return weak.Make(&c[:1][0])
+// chunkRef is a weak reference to a buffered chunk, which tells whether
+// anything still holds it after a GC.
+type chunkRef = weak.Pointer[walkChunk]
+
+// heldEntriesLocked counts the entries the walk has buffered. The caller
+// holds w.mu.
+func (w *syncWalk) heldEntriesLocked() int {
+	n := 0
+	if w.cur != nil {
+		n = len(w.cur.recs)
+	}
+	for _, c := range w.full {
+		n += len(c.recs)
+	}
+	return n
+}
+
+// bufferedEntriesLocked decodes the entries the walk has buffered, oldest
+// first. The caller holds w.mu.
+func (w *syncWalk) bufferedEntriesLocked() []encoding.ManifestEntry {
+	var out []encoding.ManifestEntry
+	for _, c := range w.full {
+		out = c.decode(out)
+	}
+	if w.cur != nil {
+		out = w.cur.decode(out)
+	}
+	return out
+}
+
+// chunkRefsLocked takes weak references to the chunks the walk holds. The
+// caller holds w.mu.
+func (w *syncWalk) chunkRefsLocked() []chunkRef {
+	var refs []chunkRef
+	for _, c := range w.full {
+		refs = append(refs, weak.Make(c))
+	}
+	if w.cur != nil {
+		refs = append(refs, weak.Make(w.cur))
+	}
+	return refs
 }
 
 // TestSyncWalkDrainedEarlyBufferFreesChunks fills an early walk buffer of
@@ -56,7 +109,12 @@ func TestSyncWalkDrainedEarlyBufferFreesChunks(t *testing.T) {
 			}
 
 			w.stream(streamCap)
+			w.mu.Lock()
 			taken := make(map[chunkRef]struct{})
+			for _, ref := range w.chunkRefsLocked() {
+				taken[ref] = struct{}{}
+			}
+			w.mu.Unlock()
 			var batch []encoding.ManifestEntry
 			for {
 				var err error
@@ -64,7 +122,6 @@ func TestSyncWalkDrainedEarlyBufferFreesChunks(t *testing.T) {
 				if err != nil || len(batch) == 0 {
 					t.Fatalf("take ended with %d entries: %v", len(batch), err)
 				}
-				taken[refChunk(batch)] = struct{}{}
 				if w.buffered() <= streamCap {
 					break // the handler releases its slot here
 				}
@@ -88,7 +145,10 @@ func TestSyncWalkDrainedEarlyBufferFreesChunks(t *testing.T) {
 				t.Errorf("walk buffered %d bytes after stream(%d)", buffered, streamCap)
 			}
 			// The chunks the walk holds may be reused ones the handler took.
-			limit := syncWalkFreeChunks + 1 + held
+			// The handler holds a decoded slice, not a chunk. Blocks go back
+			// to bufpool, whose pool the weak references cannot see; the
+			// heap test covers them.
+			limit := syncWalkFreeChunks + held
 			runtime.GC()
 			live := 0
 			for ref := range taken {
@@ -98,7 +158,7 @@ func TestSyncWalkDrainedEarlyBufferFreesChunks(t *testing.T) {
 			}
 			runtime.KeepAlive(batch)
 			if live > limit {
-				t.Fatalf("%d of %d chunks taken from a %d-chunk early buffer are still reachable; want at most %d (%d spare, the handler's, %d buffered)",
+				t.Fatalf("%d of %d chunks taken from a %d-chunk early buffer are still reachable; want at most %d (%d spare, %d buffered)",
 					live, len(taken), earlyChunks, limit, syncWalkFreeChunks, held)
 			}
 		})
@@ -348,13 +408,12 @@ func newRetainWalker(n, pathLen, rootLen, blobLen, blobCap int) *retainWalker {
 	}
 }
 
-// entryBytes is the memory each entry retains.
+// entryBytes is the memory each entry takes once buffered. The buffer
+// copies the path and blob bytes, so neither the blob's spare capacity nor
+// the full path behind the path stays reachable; the heap checks confirm
+// it.
 func (w *retainWalker) entryBytes() int64 {
-	n := syncWalkEntryOverhead + int64(w.pathLen+w.blobCap)
-	if w.rootLen > 0 {
-		n += int64(w.rootLen + 1)
-	}
-	return n
+	return syncWalkEntryOverhead + int64(w.pathLen+w.blobLen)
 }
 
 func (w *retainWalker) walk(_ string, fn func(encoding.WalkResult) error) error {
@@ -400,11 +459,11 @@ var retainCases = []struct {
 	// so that a walk counting lengths fills it before the walker ends.
 	streamCap int64
 }{
-	// 16 KiB of capacity behind 64 bytes, as the encoder returned for the
-	// bitmap of a 512 MiB file with few pages resident.
-	{"page-cache capacity", func() *retainWalker { return newRetainWalker(2048, 16, 0, 64, 16<<10) }, 256 << 10},
-	// 32-byte paths inside 4000-byte full paths.
-	{"path within full path", func() *retainWalker { return newRetainWalker(8192, 32, 4000, 0, 0) }, 256 << 10},
+	// 4 KiB of capacity behind 64 bytes, as the encoder returned for the
+	// bitmap of a 128 MiB file with few pages resident.
+	{"page-cache capacity", func() *retainWalker { return newRetainWalker(32768, 16, 0, 64, 4<<10) }, 256 << 10},
+	// 32-byte paths inside 1000-byte full paths.
+	{"path within full path", func() *retainWalker { return newRetainWalker(65536, 32, 1000, 0, 0) }, 256 << 10},
 }
 
 // TestSyncWalkBufferCountsRetainedBytes fills a walk's buffer with entries
@@ -418,6 +477,11 @@ func TestSyncWalkBufferCountsRetainedBytes(t *testing.T) {
 			walker := tc.walker()
 			perEntry := walker.entryBytes()
 			want := walkCap / perEntry
+			// Block tails the buffer counts: a whole block per chunk at
+			// most, and the tail each full block leaves.
+			b := walker.pathLen + walker.blobLen
+			tailPerEntry := (syncWalkBlockBytes+syncWalkChunk-1)/syncWalkChunk + (b+syncWalkBlockBytes/b-1)/(syncWalkBlockBytes/b)
+			least := walkCap / (perEntry + int64(tailPerEntry))
 			if int64(walker.n) < 4*want {
 				t.Fatalf("walker yields %d entries, too close to the %d the cap admits", walker.n, want)
 			}
@@ -430,8 +494,8 @@ func TestSyncWalkBufferCountsRetainedBytes(t *testing.T) {
 			})
 			waitStable(t, "the walk", walker.yielded.Load)
 			y := walker.yielded.Load()
-			if y > want || y < want-1 {
-				t.Errorf("walk buffered %d entries retaining %d bytes each under a %d-byte cap, want %d", y, perEntry, int64(walkCap), want)
+			if y > want || y < least {
+				t.Errorf("walk buffered %d entries retaining %d bytes each under a %d-byte cap, want %d to %d", y, perEntry, int64(walkCap), least, want)
 			}
 			held := heapLiveBytes() - base
 			runtime.KeepAlive(w)
@@ -491,11 +555,14 @@ func startRetainSYNC(t *testing.T, root string, walk encoding.Walker, streamCap 
 
 // stalledSYNCHeapBound is the most heap a SYNC that stalled on its first
 // response frame may hold with its walk buffer at streamCap: that buffer,
-// the chunk the handler holds, which was filled under the same cap, the
-// walk's chunk arrays, the response's first frame, and 1 MiB of slack.
+// the chunk the handler holds decoded, which was filled under the same cap
+// and whose slice of 1024 entries takes about 104 KiB, the walk's record
+// arrays and the unused tail of its current block, the response's first
+// frame, and 1 MiB of slack.
 func stalledSYNCHeapBound(streamCap int64) int64 {
 	chunkMem := int64(syncWalkChunk) * syncWalkEntryOverhead
-	return 2*streamCap + (syncWalkFreeChunks+3)*chunkMem + 2*encoding.DefaultBodyRampBytes + 1<<20
+	decoded := int64(syncWalkChunk) * int64(unsafe.Sizeof(encoding.ManifestEntry{}))
+	return 2*streamCap + (syncWalkFreeChunks+2)*chunkMem + decoded + syncWalkBlockBytes + 2*encoding.DefaultBodyRampBytes + 1<<20
 }
 
 // TestHandleSYNCStalledReaderCountsRetainedBytes runs a cache-map=send
@@ -577,8 +644,9 @@ func TestHandleSYNCLongRootHoldsStreamCap(t *testing.T) {
 			}
 		}
 	}
-	// The shortest full path, a directory's.
-	perEntry := syncWalkEntryOverhead + int64(len(root)+len("/s00"))
+	// The shortest path, a directory's. The buffer copies paths, not the
+	// full paths they share a root with.
+	perEntry := syncWalkEntryOverhead + int64(len("s00"))
 	limit := 2*(syncWalkStreamBytes/perEntry) + 2
 
 	var yielded atomic.Int64
@@ -646,11 +714,7 @@ func TestSyncWalkPageCacheBlobsFollowLength(t *testing.T) {
 	waitStable(t, "the walk", yielded.Load)
 
 	w.mu.Lock()
-	var entries []encoding.ManifestEntry
-	for _, c := range w.full {
-		entries = append(entries, c.entries...)
-	}
-	entries = append(entries, w.cur...)
+	entries := w.bufferedEntriesLocked()
 	buffered := w.bytes
 	w.mu.Unlock()
 	withBlob, oversized := 0, 0
@@ -676,5 +740,218 @@ func TestSyncWalkPageCacheBlobsFollowLength(t *testing.T) {
 	if y := yielded.Load(); y != files {
 		t.Fatalf("walk buffered %d of %d files (%d accounted bytes of a %d-byte cap); %d carried a page-cache blob",
 			y, files, buffered, int64(walkCap), withBlob)
+	}
+}
+
+// genWalkEntries returns n entries that cover what a walk can buffer:
+// every entry type, mode bits up to 0o7777, empty and long paths, symlink
+// targets, page-cache blobs from empty to well past syncWalkBlockBytes,
+// and LinkTarget -1 or a file ID. big is the largest byte length one
+// field may take.
+func genWalkEntries(rng *rand.Rand, n, big int) []encoding.ManifestEntry {
+	types := []byte{0, encoding.EntryTypeFile, encoding.EntryTypeDir, encoding.EntryTypeSymlink, encoding.EntryTypeHard, 0xff}
+	length := func() int {
+		switch rng.Intn(8) {
+		case 0:
+			return 0
+		case 1:
+			return rng.Intn(big + 1)
+		case 2:
+			// Around a block boundary.
+			return max(0, syncWalkBlockBytes-8+rng.Intn(16))
+		default:
+			return rng.Intn(64)
+		}
+	}
+	fill := func(n int, base byte) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = base + byte(rng.Intn(26))
+		}
+		return b
+	}
+	out := make([]encoding.ManifestEntry, n)
+	for i := range out {
+		e := encoding.ManifestEntry{
+			Type:       types[rng.Intn(len(types))],
+			ID:         rng.Uint64(),
+			Size:       rng.Int63() - rng.Int63(),
+			Mtime:      rng.Int63() - rng.Int63(),
+			Mode:       os.FileMode(rng.Intn(0o10000)),
+			Path:       string(fill(length(), 'a')),
+			LinkTarget: -1,
+		}
+		if rng.Intn(3) == 0 {
+			e.LinkTarget = rng.Int63()
+		}
+		if rng.Intn(3) == 0 {
+			e.LinkPath = string(fill(length(), 'A'))
+		}
+		if rng.Intn(3) == 0 {
+			e.PageCache = fill(length(), 0)
+		}
+		out[i] = e
+	}
+	return out
+}
+
+// sameWalkEntry reports whether got carries want's fields exactly. A
+// page-cache blob may come back nil for an empty one.
+func sameWalkEntry(got, want *encoding.ManifestEntry) bool {
+	return got.Type == want.Type && got.ID == want.ID && got.Size == want.Size &&
+		got.Mtime == want.Mtime && got.Mode == want.Mode && got.Path == want.Path &&
+		got.LinkTarget == want.LinkTarget && got.LinkPath == want.LinkPath &&
+		bytes.Equal(got.PageCache, want.PageCache)
+}
+
+// cloneWalkEntries deep-copies entries, so later writes to their bytes
+// cannot reach the copies.
+func cloneWalkEntries(entries []encoding.ManifestEntry) []encoding.ManifestEntry {
+	out := make([]encoding.ManifestEntry, len(entries))
+	for i, e := range entries {
+		e.Path = strings.Clone(e.Path)
+		e.LinkPath = strings.Clone(e.LinkPath)
+		e.PageCache = bytes.Clone(e.PageCache)
+		out[i] = e
+	}
+	return out
+}
+
+// FuzzSyncWalkChunkRoundTrip checks the walk buffer's compact records: a
+// chunk's entries decode to exactly the entries added, whatever their
+// type, mode, lengths, or link target, and the decoded entries share no
+// memory with the chunk. The chunk is then reset, its pooled blocks are
+// taken back and overwritten, and it is refilled; the decoded entries must
+// not change. Writing to a decoded blob must not reach the next decode.
+func FuzzSyncWalkChunkRoundTrip(f *testing.F) {
+	f.Add(uint64(1), uint16(0), uint32(0))
+	f.Add(uint64(2), uint16(1), uint32(10))
+	f.Add(uint64(3), uint16(300), uint32(200))
+	f.Add(uint64(4), uint16(40), uint32(70_000))
+	f.Add(uint64(5), uint16(syncWalkChunk), uint32(4096))
+	f.Add(uint64(6), uint16(8), uint32(300_000))
+	f.Fuzz(func(t *testing.T, seed uint64, n uint16, big uint32) {
+		rng := rand.New(rand.NewSource(int64(seed)))
+		count := int(n) % (syncWalkChunk + 1)
+		limit := int(big % (1 << 19))
+		if count*limit > 8<<20 {
+			// Bound the chunk's memory to a few MiB per input.
+			limit = (8 << 20) / max(count, 1)
+		}
+		entries := genWalkEntries(rng, count, limit)
+		want := cloneWalkEntries(entries)
+
+		c := &walkChunk{recs: make([]walkRec, 0, syncWalkChunk)}
+		for i := range entries {
+			if err := c.add(&entries[i]); err != nil {
+				t.Fatalf("add entry %d: %v", i, err)
+			}
+		}
+		// The walker may reuse its own buffers once fn returns.
+		for i := range entries {
+			for j := range entries[i].PageCache {
+				entries[i].PageCache[j] = 0xEE
+			}
+		}
+		got := c.decode(nil)
+		again := c.decode(nil)
+		if len(got) != len(want) {
+			t.Fatalf("decoded %d entries, added %d", len(got), len(want))
+		}
+		for i := range got {
+			if !sameWalkEntry(&got[i], &want[i]) {
+				t.Fatalf("entry %d decoded as %s, added %s", i, describeWalkEntry(&got[i]), describeWalkEntry(&want[i]))
+			}
+			// A decoded blob belongs to its entry alone.
+			for j := range got[i].PageCache {
+				got[i].PageCache[j] ^= 0xFF
+			}
+		}
+		for i := range again {
+			if !sameWalkEntry(&again[i], &want[i]) {
+				t.Fatalf("entry %d changed after an earlier decode's blob was written: %s", i, describeWalkEntry(&again[i]))
+			}
+		}
+
+		// Return the blocks, take them back from the pool, and overwrite
+		// them; then refill the chunk with other entries.
+		c.reset()
+		var held []*[]byte
+		for _, size := range []int{syncWalkBlockBytes, syncWalkBlockBytes, 128 << 10, 256 << 10, 512 << 10} {
+			for range 4 {
+				p, err := bufpool.Get(size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for j := range *p {
+					(*p)[j] = 0x5A
+				}
+				held = append(held, p)
+			}
+		}
+		for _, p := range held {
+			bufpool.Put(p)
+		}
+		refill := genWalkEntries(rng, count, limit)
+		for i := range refill {
+			if err := c.add(&refill[i]); err != nil {
+				t.Fatalf("refill entry %d: %v", i, err)
+			}
+		}
+		for i := range again {
+			if !sameWalkEntry(&again[i], &want[i]) {
+				t.Fatalf("entry %d changed once its chunk was reset and reused: %s", i, describeWalkEntry(&again[i]))
+			}
+		}
+		next := c.decode(nil)
+		for i := range next {
+			if !sameWalkEntry(&next[i], &refill[i]) {
+				t.Fatalf("reused chunk: entry %d decoded as %s, added %s", i, describeWalkEntry(&next[i]), describeWalkEntry(&refill[i]))
+			}
+		}
+		c.reset()
+	})
+}
+
+func describeWalkEntry(e *encoding.ManifestEntry) string {
+	short := func(s string) string {
+		if len(s) > 24 {
+			return fmt.Sprintf("%q...(%d bytes)", s[:24], len(s))
+		}
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("{type %d id %d size %d mtime %d mode %o path %s link %s target %d blob %d bytes}",
+		e.Type, e.ID, e.Size, e.Mtime, e.Mode, short(e.Path), short(e.LinkPath), e.LinkTarget, len(e.PageCache))
+}
+
+// TestSyncWalkChunkRoundTripsHugeEntry adds an entry larger than the
+// largest pooled bucket, which takes a block of its own outside the pool,
+// between two small entries, and checks all three decode intact and that
+// reset releases the block without handing it to the pool.
+func TestSyncWalkChunkRoundTripsHugeEntry(t *testing.T) {
+	huge := bytes.Repeat([]byte("h"), bufpool.MaxBucket+3)
+	entries := []encoding.ManifestEntry{
+		{Type: encoding.EntryTypeFile, ID: 1, Mode: 0o4755, Path: "a", LinkTarget: -1},
+		{Type: encoding.EntryTypeFile, ID: 2, Mode: 0o7777, Path: "big", PageCache: huge, LinkTarget: -1},
+		{Type: encoding.EntryTypeSymlink, ID: 3, Mode: 0o777, Path: "c", LinkPath: "a", LinkTarget: -1},
+	}
+	c := &walkChunk{recs: make([]walkRec, 0, syncWalkChunk)}
+	for i := range entries {
+		if err := c.add(&entries[i]); err != nil {
+			t.Fatalf("add entry %d: %v", i, err)
+		}
+	}
+	got := c.decode(nil)
+	for i := range entries {
+		if !sameWalkEntry(&got[i], &entries[i]) {
+			t.Fatalf("entry %d decoded as %s, added %s", i, describeWalkEntry(&got[i]), describeWalkEntry(&entries[i]))
+		}
+	}
+	if want := syncWalkEntryOverhead + int64(len(huge)) + 3; syncWalkEntryBytes(&entries[1]) != want {
+		t.Fatalf("a %d byte entry is accounted as %d bytes, want %d", len(huge)+3, syncWalkEntryBytes(&entries[1]), want)
+	}
+	c.reset()
+	if len(c.blocks) != 0 || len(c.recs) != 0 {
+		t.Fatalf("reset left %d blocks and %d records", len(c.blocks), len(c.recs))
 	}
 }

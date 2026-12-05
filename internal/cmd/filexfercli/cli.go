@@ -266,40 +266,52 @@ func (ps *txState) ensureStagingDir() error { return os.MkdirAll(ps.StagingDir, 
 // currently on disk, using meta for header fields (Root, Mode, etc.).
 // If targetDir does not exist the returned manifest has no entries.
 func scanLocalDir(targetDir string, meta *tx.Manifest) (*tx.Manifest, error) {
-	return scanLocalDirWith(nil, targetDir, meta)
+	out := manifestHeaderOf(meta)
+	err := localDirEntries(nil, targetDir)(func(e tx.ManifestEntry) error {
+		out.Entries = append(out.Entries, e)
+		return nil
+	})
+	out.Size() // warm cache
+	return out, err
 }
 
-// scanLocalDirWith is scanLocalDir through walk; nil walks the filesystem.
-func scanLocalDirWith(walk encoding.Walker, targetDir string, meta *tx.Manifest) (*tx.Manifest, error) {
-	if walk == nil {
-		walk = encoding.WalkManifestEntries
-	}
-	out := &tx.Manifest{
+// manifestHeaderOf is a manifest with meta's header fields and no entries.
+func manifestHeaderOf(meta *tx.Manifest) *tx.Manifest {
+	return &tx.Manifest{
 		TransferID:  meta.TransferID,
 		Root:        meta.Root,
 		Mode:        meta.Mode,
 		LinkMbps:    meta.LinkMbps,
 		Concurrency: meta.Concurrency,
 	}
-	if _, err := os.Stat(targetDir); os.IsNotExist(err) {
-		return out, nil
+}
+
+// localDirEntries returns a source that walks targetDir with walk (nil
+// means the filesystem) and yields each entry, in the shape
+// tx.SyncManifestRequest.OldEntries takes. A missing targetDir yields
+// nothing.
+func localDirEntries(walk encoding.Walker, targetDir string) func(yield func(tx.ManifestEntry) error) error {
+	if walk == nil {
+		walk = encoding.WalkManifestEntries
 	}
-	err := walk(targetDir, func(result encoding.WalkResult) error {
-		entry := result.Entry
-		out.Entries = append(out.Entries, tx.ManifestEntry{
-			Type:       entry.Type,
-			ID:         entry.ID,
-			Size:       entry.Size,
-			Mtime:      entry.Mtime,
-			Mode:       entry.Mode,
-			Path:       entry.Path,
-			LinkTarget: entry.LinkTarget,
-			LinkPath:   entry.LinkPath,
+	return func(yield func(tx.ManifestEntry) error) error {
+		if _, err := os.Stat(targetDir); os.IsNotExist(err) {
+			return nil
+		}
+		return walk(targetDir, func(result encoding.WalkResult) error {
+			entry := result.Entry
+			return yield(tx.ManifestEntry{
+				Type:       entry.Type,
+				ID:         entry.ID,
+				Size:       entry.Size,
+				Mtime:      entry.Mtime,
+				Mode:       entry.Mode,
+				Path:       entry.Path,
+				LinkTarget: entry.LinkTarget,
+				LinkPath:   entry.LinkPath,
+			})
 		})
-		return nil
-	})
-	out.Size() // warm cache
-	return out, err
+	}
 }
 
 // parsedSource is a parsed copy/get source argument: either a local
