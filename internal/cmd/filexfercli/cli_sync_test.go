@@ -230,6 +230,32 @@ func syncDelta(tb testing.TB, src []encoding.ManifestEntry, srcRoot string) (out
 	return outSrc, dst, removed
 }
 
+// writeGenTree creates entries under root, with file contents cut from one
+// 16 KiB buffer.
+func writeGenTree(tb testing.TB, root string, entries []encoding.ManifestEntry) {
+	tb.Helper()
+	content := make([]byte, 16<<10)
+	byID := make(map[int64]string, len(entries))
+	for _, e := range entries {
+		full := filepath.Join(root, filepath.FromSlash(e.Path))
+		byID[int64(e.ID)] = full
+		var err error
+		switch e.Type {
+		case encoding.EntryTypeDir:
+			err = os.Mkdir(full, 0o755)
+		case encoding.EntryTypeSymlink:
+			err = os.Symlink(e.LinkPath, full)
+		case encoding.EntryTypeHard:
+			err = os.Link(byID[e.LinkTarget], full)
+		default:
+			err = os.WriteFile(full, content[:e.Size], 0o644)
+		}
+		if err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
 // syncDrive is the latency a walk of cold metadata waits for: one read per
 // directory and one per syncInodesPerBlock entries. warm waits for none.
 type syncDrive struct {
@@ -618,26 +644,7 @@ func FuzzManifestDeltaRenumbered(f *testing.F) {
 func TestSyncTreeWalksLikeFilesystem(t *testing.T) {
 	entries := genSyncTree(syncTreeSeed, 3000)
 	root := t.TempDir()
-	content := make([]byte, 16<<10)
-	byID := make(map[int64]string, len(entries))
-	for _, e := range entries {
-		full := filepath.Join(root, filepath.FromSlash(e.Path))
-		byID[int64(e.ID)] = full
-		var err error
-		switch e.Type {
-		case encoding.EntryTypeDir:
-			err = os.Mkdir(full, 0o755)
-		case encoding.EntryTypeSymlink:
-			err = os.Symlink(e.LinkPath, full)
-		case encoding.EntryTypeHard:
-			err = os.Link(byID[e.LinkTarget], full)
-		default:
-			err = os.WriteFile(full, content[:e.Size], 0o644)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeGenTree(t, root, entries)
 	var got []encoding.ManifestEntry
 	if err := encoding.WalkManifestEntries(root, func(r encoding.WalkResult) error {
 		got = append(got, r.Entry)
@@ -812,5 +819,97 @@ func TestRunCLICopySyncHardLinksRenumbered(t *testing.T) {
 				t.Errorf("destination-only file survived the sync: %v", err)
 			}
 		})
+	}
+}
+
+// TestSyncDifferences checks the key that tells runSync a round repeated
+// the last one: the order of entries does not matter, nor does an entry's
+// ID, which each manifest numbers anew, so a hard link compares by its
+// target's path; any change to a new or stale entry's source attributes
+// does, as does the kind of difference; removed paths compare by path
+// alone.
+func TestSyncDifferences(t *testing.T) {
+	file := tx.ManifestEntry{Type: encoding.EntryTypeFile, ID: 3, Size: 10, Mtime: 100, Mode: 0o644, Path: "d/f", LinkTarget: -1}
+	link := tx.ManifestEntry{Type: encoding.EntryTypeSymlink, ID: 4, Mtime: 100, Mode: 0o777, Path: "d/l", LinkTarget: -1, LinkPath: "f"}
+	hard := tx.ManifestEntry{Type: encoding.EntryTypeHard, ID: 5, Size: 10, Mtime: 100, Mode: 0o644, Path: "d/h", LinkTarget: 3}
+	targets := map[uint64]string{3: "d/f"}
+	base := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, targets)
+
+	if got := syncDifferences([]tx.ManifestEntry{hard, link, file}, []tx.ManifestEntry{hard, file}, []string{"b", "a"}, targets); got != base {
+		t.Fatalf("reordered differences %+v, want %+v", got, base)
+	}
+	// The next manifest numbers every entry differently; the hard link's
+	// target keeps its path under its new ID.
+	renumbered, relinked, rehard := file, link, hard
+	renumbered.ID, relinked.ID, rehard.ID, rehard.LinkTarget = 30, 40, 50, 30
+	renumbered.PageCache = []byte{1}
+	renumberedTargets := map[uint64]string{30: "d/f"}
+	if got := syncDifferences([]tx.ManifestEntry{renumbered, relinked, rehard}, []tx.ManifestEntry{renumbered, rehard}, []string{"a", "b"}, renumberedTargets); got != base {
+		t.Fatalf("renumbered differences %+v, want %+v", got, base)
+	}
+	// A LinkTarget on an entry that is not a hard link is not an attribute.
+	stray := file
+	stray.LinkTarget = 7
+	if got := syncDifferences([]tx.ManifestEntry{stray, link, hard}, []tx.ManifestEntry{stray, hard}, []string{"a", "b"}, targets); got != base {
+		t.Fatalf("a file's LinkTarget changed the differences: %+v, want %+v", got, base)
+	}
+	// A hard link retargeted to another path differs, new or stale, whether
+	// its target ID changed or not.
+	for name, retarget := range map[string]struct {
+		id      int64
+		targets map[uint64]string
+	}{
+		"same-id":  {3, map[uint64]string{3: "d/g"}},
+		"other-id": {8, map[uint64]string{3: "d/f", 8: "d/g"}},
+	} {
+		moved := hard
+		moved.LinkTarget = retarget.id
+		if got := syncDifferences([]tx.ManifestEntry{file, link, moved}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, retarget.targets); got == base {
+			t.Errorf("new hard link retargeted (%s), differences still %+v", name, got)
+		}
+		if got := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{file, moved}, []string{"a", "b"}, retarget.targets); got == base {
+			t.Errorf("stale hard link retargeted (%s), differences still %+v", name, got)
+		}
+	}
+
+	for name, change := range map[string]func(e *tx.ManifestEntry){
+		"type":      func(e *tx.ManifestEntry) { e.Type = encoding.EntryTypeDir },
+		"size":      func(e *tx.ManifestEntry) { e.Size++ },
+		"mtime":     func(e *tx.ManifestEntry) { e.Mtime++ },
+		"mode":      func(e *tx.ManifestEntry) { e.Mode = 0o600 },
+		"link-path": func(e *tx.ManifestEntry) { e.LinkPath = "g" },
+		"path":      func(e *tx.ManifestEntry) { e.Path = "d/g" },
+	} {
+		changed := file
+		change(&changed)
+		if got := syncDifferences([]tx.ManifestEntry{changed, link, hard}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, targets); got == base {
+			t.Errorf("new entry's %s changed, differences still %+v", name, got)
+		}
+		if got := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{changed, hard}, []string{"a", "b"}, targets); got == base {
+			t.Errorf("stale entry's %s changed, differences still %+v", name, got)
+		}
+	}
+
+	// The same entry new in one round and stale in the next is not a
+	// repeat, and a removed path never equals an entry at that path.
+	if syncDifferences([]tx.ManifestEntry{file}, nil, nil, nil) == syncDifferences(nil, []tx.ManifestEntry{file}, nil, nil) {
+		t.Fatal("a new entry and the same entry stale compare equal")
+	}
+	if syncDifferences(nil, nil, []string{"d/f"}, nil) == syncDifferences([]tx.ManifestEntry{file}, nil, nil, nil) {
+		t.Fatal("a removed path equals a new entry at that path")
+	}
+	// With the counts equal, swapping which entry is new and which stale
+	// still differs, and so does moving a byte between path and link path.
+	if syncDifferences([]tx.ManifestEntry{file}, []tx.ManifestEntry{link}, nil, nil) == syncDifferences([]tx.ManifestEntry{link}, []tx.ManifestEntry{file}, nil, nil) {
+		t.Fatal("swapping the new and stale entries compares equal")
+	}
+	ab, a := link, link
+	ab.Path, ab.LinkPath = "ab", ""
+	a.Path, a.LinkPath = "a", "b"
+	if syncDifferences([]tx.ManifestEntry{ab}, nil, nil, nil) == syncDifferences([]tx.ManifestEntry{a}, nil, nil, nil) {
+		t.Fatal("moving a byte from the path to the link path compares equal")
+	}
+	if got := syncDifferences(nil, nil, []string{"a", "c"}, nil); got == syncDifferences(nil, nil, []string{"a", "b"}, nil) {
+		t.Fatalf("different removed paths compare equal: %+v", got)
 	}
 }

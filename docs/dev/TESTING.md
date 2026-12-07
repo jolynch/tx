@@ -77,7 +77,8 @@ fuzzing.
   own CI job), which is skipped unless `TX_BENCH_THROUGHPUT_SIZE` is set.
   `BenchmarkSyncInMemory` (`internal/cmd/filexfercli`) syncs generated nested
   trees, with both walks waiting a drive's read latency; the suite runs it
-  as the `sync` case.
+  as the `sync` case. `BenchmarkCopyVerify` runs whole copies of such a
+  tree at `--verify` none, meta, and full, with the same simulated walks.
   Benchmarks that must reach unexported functions — request splitting and
   body parsing — live in their own package instead, and every package
   carrying benchmarks is listed in the Makefile's `bench` target, which is

@@ -411,12 +411,15 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 
 	if cfg.skipFetch {
 		if cfg.verifyMeta {
-			return verifyCopy(serverURL, cfg, stdout, stderr)
+			return verifyCopy(serverURL, cfg, nil, stdout, stderr)
 		}
 		return 0
 	}
 
 	cfg.stats.Phase("data")
+	// dataSync records how the data phase's sync into an existing
+	// destination ended.
+	var dataSync syncOutcome
 	if localExists {
 		syncCfg := syncArgs{
 			sourceDir:           cfg.remoteSrc,
@@ -439,10 +442,17 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 			sourceChanges:       sourceChanges,
 			stats:               cfg.stats,
 			client:              cfg.client,
+			outcome:             &dataSync,
 		}
 		if code := runSync(serverURL, syncCfg, stdout, stderr); code != 0 {
 			printMetadataMirrorWarnings(stderr, "copy", metadataFailures.snapshot(), copyVerbosity)
 			return code
+		}
+		if dataSync.declined {
+			// The user chose to leave the destination as it is; a closing
+			// SYNC or verify would change or fail it regardless. Drop the
+			// state, so no later run resumes or reports the declined copy.
+			return cleanupCopyState(cfg.localDst, stderr)
 		}
 	} else {
 		startCfg := startArgs{
@@ -479,16 +489,29 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 	// fails if the remote still has differences after the cap.
 	needConverge := cfg.cacheLoadEnabled ||
 		cfg.verifyMeta || cfg.verifyDataSamplePct > 0 || cfg.verifyBudget > 0
+	exitCode := 0
+	var converged syncOutcome
 	if needConverge {
+		// The closing SYNC walks the destination when verify-meta would walk
+		// it anyway. It sends the saved manifest instead when --cache-load
+		// needs that manifest's page-cache snapshots.
+		liveWalk := cfg.verifyMeta && !cfg.cacheLoadEnabled
 		if code := runEndOfCopyConvergence(
 			serverURL, cfg,
 			auth,
 			ackEvery, compress, fsyncInterval, probeBytes,
 			progressTargets, progressInterval,
 			metadataFailures, sourceChanges,
+			liveWalk, &converged,
 			stdout, stderr,
 		); code != 0 {
-			return code
+			if !cfg.verifyMeta || !converged.notConverged {
+				return code
+			}
+			// The closing SYNC could not repair the destination, as when a
+			// file's metadata will not apply. Verify anyway, so the run
+			// reports what differs and still checks the data.
+			exitCode = code
 		}
 	} else if n := sourceChanges.count(); n > 0 {
 		// Without the closing SYNC nothing fetches the marked files in this
@@ -497,9 +520,8 @@ func runCopyCLI(args []string, stdout io.Writer, stderr io.Writer) (code int) {
 		return 1
 	}
 
-	exitCode := 0
 	if cfg.verifyMeta {
-		if code := verifyCopy(serverURL, cfg, stdout, stderr); code != 0 {
+		if code := verifyCopy(serverURL, cfg, converged.liveMatch, stdout, stderr); code != 0 && exitCode == 0 {
 			exitCode = code
 		}
 	}
@@ -619,6 +641,11 @@ func clampCachePercent(pct float64) float64 {
 // from the saved snapshot. Returns 0 on convergence (within
 // maxSyncRounds) and non-zero with a "remote has not converged" log line
 // otherwise.
+//
+// With liveWalk, every round walks the destination into its SYNC,
+// alongside the server's walk, and outcome records a round that converged
+// on that walk so verify-meta need not walk the destination again.
+// Otherwise round 0 sends the saved manifest, which needs no walk.
 func runEndOfCopyConvergence(
 	serverURL string,
 	cfg copyCLIConfig,
@@ -631,6 +658,8 @@ func runEndOfCopyConvergence(
 	progressInterval time.Duration,
 	metadataFailures *metadataFailureCollector,
 	sourceChanges *sourceChangeMarker,
+	liveWalk bool,
+	outcome *syncOutcome,
 	stdout io.Writer,
 	stderr io.Writer,
 ) int {
@@ -639,7 +668,16 @@ func runEndOfCopyConvergence(
 		fmt.Fprintf(stderr, "copy-converge: skip (%v)\n", err)
 		return 0
 	}
-	saved, err := tx.LoadManifest(ps.ServerManifestPath)
+	// Round 0 compares against the saved manifest only when the closing
+	// SYNC does not walk the destination. Marked source changes need the
+	// walk too: the saved manifest says the marked files match, so only a
+	// comparison with the destination fetches them again.
+	var saved *tx.Manifest
+	if liveWalk || sourceChanges.count() > 0 {
+		_, err = os.Stat(ps.ServerManifestPath)
+	} else {
+		saved, err = tx.LoadManifest(ps.ServerManifestPath)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "copy-converge: skip (load manifest: %v)\n", err)
 		return 0
@@ -671,12 +709,22 @@ func runEndOfCopyConvergence(
 		initialOldManifest:  saved,
 		cacheMap:            cacheMap,
 		logPrefix:           "copy-converge",
+		outcome:             outcome,
 	}
-	if sourceChanges.count() > 0 {
-		// The saved manifest says the marked files match; compare against
-		// the destination instead, so this SYNC fetches them again.
-		syncCfg.initialOldManifest = nil
+	code := runSync(serverURL, syncCfg, stdout, stderr)
+	if code == 0 || saved != nil || !outcome.walkFailed || sourceChanges.count() > 0 {
+		return code
 	}
+	// A walk of the destination can stall longer than the server waits for
+	// a request body. Converge once more on the saved manifest, as a copy
+	// without verify-meta does, and leave verify-meta to walk on its own.
+	if saved, err = tx.LoadManifest(ps.ServerManifestPath); err != nil {
+		fmt.Fprintf(stderr, "copy-converge: skip (load manifest: %v)\n", err)
+		return code
+	}
+	fmt.Fprintln(stderr, "copy-converge: retrying with the saved manifest")
+	*outcome = syncOutcome{}
+	syncCfg.initialOldManifest = saved
 	return runSync(serverURL, syncCfg, stdout, stderr)
 }
 
@@ -876,117 +924,4 @@ func countManifestEntryTypes(entries []tx.ManifestEntry) (files, hardlinks, syml
 		}
 	}
 	return
-}
-
-func verifyCopy(serverURL string, cfg copyCLIConfig, stdout io.Writer, stderr io.Writer) int {
-	ps, err := newTxState(cfg.localDst)
-	if err != nil {
-		fmt.Fprintf(stderr, "invalid target directory: %v\n", err)
-		return 2
-	}
-	serverManifest, err := tx.LoadManifest(ps.ServerManifestPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "load server manifest failed: %v\n", err)
-		return 1
-	}
-	localManifest, err := scanLocalDir(ps.TargetDir, serverManifest)
-	if err != nil {
-		fmt.Fprintf(stderr, "scan local directory failed: %v\n", err)
-		return 1
-	}
-	metaFailed := false
-	delta := compareManifestEntries(localManifest, serverManifest)
-	if len(delta.newFiles) > 0 || len(delta.staleFiles) > 0 || len(delta.removedPaths) > 0 {
-		fmt.Fprintf(
-			stderr,
-			"copy-verify-meta: [fail] mismatch new=%d (%s) stale=%d (%s) rm=%d\n",
-			len(delta.newFiles),
-			encoding.HumanBytes(delta.newBytes),
-			len(delta.staleFiles),
-			encoding.HumanBytes(delta.staleBytes),
-			len(delta.removedPaths),
-		)
-		metaFailed = true
-	} else if err := verifyCopyRemoteMetadata(serverURL, cfg, serverManifest, ps.TargetDir); err != nil {
-		fmt.Fprintf(stderr, "copy-verify-meta: [fail] %v\n", err)
-		metaFailed = true
-	} else {
-		files, hardlinks, symlinks, dirs := countManifestEntryTypes(serverManifest.Entries)
-		fmt.Fprintf(
-			stderr,
-			"copy-verify-meta: [ok] total=%d files=%d hardlinks=%d symlinks=%d dirs=%d\n",
-			len(serverManifest.Entries),
-			files,
-			hardlinks,
-			symlinks,
-			dirs,
-		)
-	}
-	return finishDataVerify(stderr, "copy-verify-data", cfg, metaFailed, func() (verifyDataResult, error) {
-		return verifyCopyDataSamples(serverURL, cfg, serverManifest, stderr)
-	})
-}
-
-func verifyCopyRemoteMetadata(serverURL string, cfg copyCLIConfig, manifest *tx.Manifest, targetDir string) error {
-	if manifest == nil {
-		return errors.New("missing manifest")
-	}
-	client, closeClient := phaseClient(cfg.client, serverURL, append(cfg.auth.options(), tx.WithClientMetrics(cfg.stats.ClientMetrics()), tx.WithEventSink(cfg.stats.EventSink()))...)
-	defer closeClient()
-	probeCtx, cancel := context.WithTimeout(context.Background(), verifyChecksumRequestTimeout)
-	_, err := client.ProbeLink(probeCtx, tx.ProbeRequest{ProbeBytes: 1})
-	cancel()
-	if err != nil {
-		return fmt.Errorf("probe metadata request limits: %w", err)
-	}
-
-	var dirs []tx.ManifestEntry
-	for _, entry := range manifest.Entries {
-		if entry.Type == encoding.EntryTypeDir {
-			dirs = append(dirs, entry)
-		}
-	}
-	labels := make(map[uint64]string, len(manifest.Entries)+1)
-	localPaths := make(map[uint64]string, len(manifest.Entries)+1)
-	labels[tx.RootFileID] = "."
-	localPaths[tx.RootFileID] = targetDir
-	for _, entry := range dirs {
-		labels[entry.ID] = entry.Path
-		localPaths[entry.ID] = filepath.Join(targetDir, filepath.FromSlash(entry.Path))
-	}
-	metaByID, err := client.GetEntryMetadata(context.Background(), manifest.TransferID, directoryMetadataPaths(manifest, dirs))
-	if err != nil {
-		return fmt.Errorf("remote metadata fetch failed: %w", err)
-	}
-	for fileID, meta := range metaByID {
-		label := labels[fileID]
-		if err := verifyLocalPathMetadata(label, localPaths[fileID], meta); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func verifyLocalPathMetadata(label string, path string, remote *tx.FileTrailerMetadata) error {
-	if remote == nil {
-		return fmt.Errorf("%s: missing remote metadata", label)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%s: stat local path: %w", label, err)
-	}
-	local := encoding.CollectFileFrameMetadata(path, info)
-	if remote.Mode != "" && remote.Mode != local.Mode {
-		return fmt.Errorf("%s: mode mismatch local=%s remote=%s", label, local.Mode, remote.Mode)
-	}
-	if remote.MtimeNS > 0 && remote.MtimeNS != local.MtimeNS {
-		return fmt.Errorf("%s: mtime mismatch local=%d remote=%d", label, local.MtimeNS, remote.MtimeNS)
-	}
-	if remote.UID != "" && remote.UID != local.UID {
-		return fmt.Errorf("%s: uid mismatch local=%s remote=%s", label, local.UID, remote.UID)
-	}
-	if remote.GID != "" && remote.GID != local.GID {
-		return fmt.Errorf("%s: gid mismatch local=%s remote=%s", label, local.GID, remote.GID)
-	}
-	return nil
 }
