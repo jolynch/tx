@@ -747,3 +747,124 @@ func verifyLocalItems(ctx context.Context, items []verifyItem, inj *faults.Injec
 	}
 	return nil
 }
+
+// verifyCopy runs verify-meta, then data verification. A non-nil liveMatch
+// is the manifest of a closing SYNC round that converged on a destination
+// walk (syncOutcome.liveMatch); verifyCopy uses it, and its SYNC's transfer,
+// in place of the saved manifest and skips its own walk and compare.
+func verifyCopy(serverURL string, cfg copyCLIConfig, liveMatch *tx.Manifest, stdout io.Writer, stderr io.Writer) int {
+	ps, err := newTxState(cfg.localDst)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid target directory: %v\n", err)
+		return 2
+	}
+	var delta manifestDelta
+	serverManifest := liveMatch
+	if serverManifest == nil {
+		serverManifest, err = tx.LoadManifest(ps.ServerManifestPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "load server manifest failed: %v\n", err)
+			return 1
+		}
+		localManifest, err := scanLocalDir(ps.TargetDir, serverManifest)
+		if err != nil {
+			fmt.Fprintf(stderr, "scan local directory failed: %v\n", err)
+			return 1
+		}
+		delta = compareManifestEntries(localManifest, serverManifest)
+	}
+	metaFailed := false
+	if len(delta.newFiles) > 0 || len(delta.staleFiles) > 0 || len(delta.removedPaths) > 0 {
+		fmt.Fprintf(
+			stderr,
+			"copy-verify-meta: [fail] mismatch new=%d (%s) stale=%d (%s) rm=%d\n",
+			len(delta.newFiles),
+			encoding.HumanBytes(delta.newBytes),
+			len(delta.staleFiles),
+			encoding.HumanBytes(delta.staleBytes),
+			len(delta.removedPaths),
+		)
+		metaFailed = true
+	} else if err := verifyCopyRemoteMetadata(serverURL, cfg, serverManifest, ps.TargetDir); err != nil {
+		fmt.Fprintf(stderr, "copy-verify-meta: [fail] %v\n", err)
+		metaFailed = true
+	} else {
+		files, hardlinks, symlinks, dirs := countManifestEntryTypes(serverManifest.Entries)
+		fmt.Fprintf(
+			stderr,
+			"copy-verify-meta: [ok] total=%d files=%d hardlinks=%d symlinks=%d dirs=%d\n",
+			len(serverManifest.Entries),
+			files,
+			hardlinks,
+			symlinks,
+			dirs,
+		)
+	}
+	return finishDataVerify(stderr, "copy-verify-data", cfg, metaFailed, func() (verifyDataResult, error) {
+		return verifyCopyDataSamples(serverURL, cfg, serverManifest, stderr)
+	})
+}
+
+func verifyCopyRemoteMetadata(serverURL string, cfg copyCLIConfig, manifest *tx.Manifest, targetDir string) error {
+	if manifest == nil {
+		return errors.New("missing manifest")
+	}
+	client, closeClient := phaseClient(cfg.client, serverURL, append(cfg.auth.options(), tx.WithClientMetrics(cfg.stats.ClientMetrics()), tx.WithEventSink(cfg.stats.EventSink()))...)
+	defer closeClient()
+	probeCtx, cancel := context.WithTimeout(context.Background(), verifyChecksumRequestTimeout)
+	_, err := client.ProbeLink(probeCtx, tx.ProbeRequest{ProbeBytes: 1})
+	cancel()
+	if err != nil {
+		return fmt.Errorf("probe metadata request limits: %w", err)
+	}
+
+	var dirs []tx.ManifestEntry
+	for _, entry := range manifest.Entries {
+		if entry.Type == encoding.EntryTypeDir {
+			dirs = append(dirs, entry)
+		}
+	}
+	labels := make(map[uint64]string, len(manifest.Entries)+1)
+	localPaths := make(map[uint64]string, len(manifest.Entries)+1)
+	labels[tx.RootFileID] = "."
+	localPaths[tx.RootFileID] = targetDir
+	for _, entry := range dirs {
+		labels[entry.ID] = entry.Path
+		localPaths[entry.ID] = filepath.Join(targetDir, filepath.FromSlash(entry.Path))
+	}
+	metaByID, err := client.GetEntryMetadata(context.Background(), manifest.TransferID, directoryMetadataPaths(manifest, dirs))
+	if err != nil {
+		return fmt.Errorf("remote metadata fetch failed: %w", err)
+	}
+	for fileID, meta := range metaByID {
+		label := labels[fileID]
+		if err := verifyLocalPathMetadata(label, localPaths[fileID], meta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyLocalPathMetadata(label string, path string, remote *tx.FileTrailerMetadata) error {
+	if remote == nil {
+		return fmt.Errorf("%s: missing remote metadata", label)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s: stat local path: %w", label, err)
+	}
+	local := encoding.CollectFileFrameMetadata(path, info)
+	if remote.Mode != "" && remote.Mode != local.Mode {
+		return fmt.Errorf("%s: mode mismatch local=%s remote=%s", label, local.Mode, remote.Mode)
+	}
+	if remote.MtimeNS > 0 && remote.MtimeNS != local.MtimeNS {
+		return fmt.Errorf("%s: mtime mismatch local=%d remote=%d", label, local.MtimeNS, remote.MtimeNS)
+	}
+	if remote.UID != "" && remote.UID != local.UID {
+		return fmt.Errorf("%s: uid mismatch local=%s remote=%s", label, local.UID, remote.UID)
+	}
+	if remote.GID != "" && remote.GID != local.GID {
+		return fmt.Errorf("%s: gid mismatch local=%s remote=%s", label, local.GID, remote.GID)
+	}
+	return nil
+}

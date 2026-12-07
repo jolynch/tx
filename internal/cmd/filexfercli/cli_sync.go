@@ -3,6 +3,7 @@ package filexfercli
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zeebo/xxh3"
 
 	"github.com/jolynch/tx"
 	"github.com/jolynch/tx/internal/filexfer"
@@ -47,7 +50,8 @@ type syncArgs struct {
 
 	// initialOldManifest, when non-nil, is used as the round-0 oldManifest
 	// supplied to SyncManifest instead of scanning the local target dir.
-	// End-of-copy convergence sets this to the saved server manifest.
+	// End-of-copy convergence sets this to the saved server manifest
+	// unless it walks the destination.
 	initialOldManifest *tx.Manifest
 	// cacheMap is forwarded to SyncManifest.CacheMap on every round.
 	// Empty / "none" disables cache-map exchange; "recv" asks the server
@@ -64,7 +68,7 @@ type syncArgs struct {
 	outcome *syncOutcome
 }
 
-// syncOutcome is what a successful runSync learned about the target.
+// syncOutcome records how runSync ended, for callers that act on it.
 type syncOutcome struct {
 	// liveMatch is the server manifest of a round that converged against a
 	// walk of the target taken during that round, so the target matched it
@@ -78,34 +82,64 @@ type syncOutcome struct {
 	// notConverged is set when the rounds kept finding differences: they
 	// ran out, or one found the same differences as the round before.
 	notConverged bool
+	// walkFailed is set when a SYNC that streamed a walk of the target
+	// failed, as when a directory read stalls past the server's idle
+	// timeout.
+	walkFailed bool
 }
 
-// syncDifferences lists a round's new, stale, and removed paths, sorted,
-// so consecutive rounds can be compared. A new or stale path carries its
-// source entry's type, size, mtime, mode, symlink path, and hard link
-// target, so a file that changed on the source between rounds is not a
-// repeat. targets maps the manifest's hard link target IDs to their paths
-// (hardLinkTargets), since each manifest numbers its entries afresh.
-func syncDifferences(newFiles, staleFiles []tx.ManifestEntry, rmPaths []string, targets map[uint64]string) []string {
-	out := make([]string, 0, len(newFiles)+len(staleFiles)+len(rmPaths))
-	key := func(op string, e tx.ManifestEntry) string {
+// syncDigest fingerprints a round's differences, so consecutive rounds can
+// be compared in constant memory. sum adds each difference's 128-bit hash,
+// so the order of the differences does not matter.
+type syncDigest struct {
+	newFiles, staleFiles, removed int
+	sum                           [2]uint64
+}
+
+// syncDifferences fingerprints a round's new, stale, and removed paths. A
+// new or stale path carries its source entry's type, size, mtime, mode,
+// symlink path, and hard link target, so a file that changed on the source
+// between rounds is not a repeat. targets maps the manifest's hard link
+// target IDs to their paths (hardLinkTargets), since each manifest numbers
+// its entries afresh.
+func syncDifferences(newFiles, staleFiles []tx.ManifestEntry, rmPaths []string, targets map[uint64]string) syncDigest {
+	d := syncDigest{newFiles: len(newFiles), staleFiles: len(staleFiles), removed: len(rmPaths)}
+	var buf []byte
+	add := func() {
+		h := xxh3.Hash128(buf)
+		d.sum[0] += h.Lo
+		d.sum[1] += h.Hi
+	}
+	str := func(s string) {
+		buf = binary.AppendUvarint(buf, uint64(len(s)))
+		buf = append(buf, s...)
+	}
+	entry := func(op byte, e tx.ManifestEntry) {
 		var target string
 		if e.Type == encoding.EntryTypeHard && e.LinkTarget >= 0 {
 			target = targets[uint64(e.LinkTarget)]
 		}
-		return fmt.Sprintf("%s%s\x00%d %d %d %d %q %q", op, e.Path, e.Type, e.Size, e.Mtime, e.Mode, target, e.LinkPath)
+		buf = append(buf[:0], op, e.Type)
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(e.Size))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(e.Mtime))
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(e.Mode))
+		str(e.Path)
+		str(target)
+		str(e.LinkPath)
+		add()
 	}
 	for _, e := range newFiles {
-		out = append(out, key("+", e))
+		entry('+', e)
 	}
 	for _, e := range staleFiles {
-		out = append(out, key("~", e))
+		entry('~', e)
 	}
 	for _, p := range rmPaths {
-		out = append(out, "-"+p)
+		buf = append(buf[:0], '-')
+		str(p)
+		add()
 	}
-	slices.Sort(out)
-	return out
+	return d
 }
 
 func confirmSyncProceed(stderr io.Writer, newCount int, staleCount int, rmCount int) bool {
@@ -143,6 +177,9 @@ func confirmSyncProceed(stderr io.Writer, newCount int, staleCount int, rmCount 
 func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer) (code int) {
 	if cfg.sourceChanges == nil {
 		cfg.sourceChanges = &sourceChangeMarker{}
+	}
+	if cfg.outcome == nil {
+		cfg.outcome = &syncOutcome{}
 	}
 	logPrefix := cfg.logPrefix
 	if logPrefix == "" {
@@ -258,17 +295,16 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 	}
 
 	var (
-		lastDifferences []string
+		lastDifferences syncDigest
 		lastMarks       int64
 	)
 	for round := 0; round < maxSyncRounds; round++ {
 		if stopOnSyncFailure() {
 			return 1
 		}
-		// The prior manifest we hand to SyncManifest. End-of-copy callers
-		// pass the saved server manifest explicitly for round 0; otherwise
-		// SYNC walks the local target dir while it sends, so this walk runs
-		// alongside the server's.
+		// The prior manifest handed to SyncManifest: the caller's saved
+		// manifest for round 0 when it passes one, otherwise a walk of the
+		// target dir that SYNC sends as it goes, alongside the server's.
 		oldManifest := manifestHeaderOf(serverManifest)
 		var oldEntries func(yield func(tx.ManifestEntry) error) error
 		if round == 0 && cfg.initialOldManifest != nil {
@@ -308,6 +344,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 			CacheMap:    cfg.cacheMap,
 		})
 		if err != nil {
+			cfg.outcome.walkFailed = oldEntries != nil
 			failf(stderr, cfg.stats, "sync failed: %v", err)
 			return 1
 		}
@@ -379,7 +416,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 				}
 				fmt.Fprintf(stderr, "%s: reapplied the root directory's mode and mtime\n", logPrefix)
 			}
-			if oldEntries != nil && cfg.outcome != nil {
+			if oldEntries != nil {
 				cfg.outcome.liveMatch = newManifest
 			}
 			fmt.Fprintf(stderr, "%s: remote and local converged, nothing to do\n", logPrefix)
@@ -393,11 +430,9 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		// entry, so a round after any such mark is never a repeat.
 		differences := syncDifferences(newFiles, staleFiles, rmPaths, match.remoteTargets)
 		marks := cfg.sourceChanges.count()
-		if round > 0 && marks == lastMarks && slices.Equal(differences, lastDifferences) {
-			if cfg.outcome != nil {
-				cfg.outcome.notConverged = true
-			}
-			fmt.Fprintf(stderr, "%s: round %d found the same %d differences as round %d; stopping\n", logPrefix, round, len(differences), round-1)
+		if round > 0 && marks == lastMarks && differences == lastDifferences {
+			cfg.outcome.notConverged = true
+			fmt.Fprintf(stderr, "%s: round %d found the same %d differences as round %d; stopping\n", logPrefix, round, differences.newFiles+differences.staleFiles+differences.removed, round-1)
 			return 1
 		}
 		lastDifferences, lastMarks = differences, marks
@@ -405,9 +440,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		// Prompt for confirmation on the first round only.
 		if round == 0 && !cfg.yes && !cfg.skipWrite {
 			if !confirmSyncProceed(stderr, len(newFiles), len(staleFiles), len(rmPaths)) {
-				if cfg.outcome != nil {
-					cfg.outcome.declined = true
-				}
+				cfg.outcome.declined = true
 				return 0
 			}
 		}
@@ -673,9 +706,7 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 	if stopOnSyncFailure() {
 		return 1
 	}
-	if cfg.outcome != nil {
-		cfg.outcome.notConverged = true
-	}
+	cfg.outcome.notConverged = true
 	fmt.Fprintf(stderr, "%s: remote has not converged after %d sync rounds\n", logPrefix, maxSyncRounds)
 	return 1
 }

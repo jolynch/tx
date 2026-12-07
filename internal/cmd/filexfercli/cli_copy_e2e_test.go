@@ -464,9 +464,44 @@ func TestRunCLICopyDeclinedSyncKeepsLocalFiles(t *testing.T) {
 	}
 }
 
-// serveCLIDeps serves deps over loopback until the test ends, then closes
-// st.
-func serveCLIDeps(tb testing.TB, st *store.Store, deps intftcp.Deps) string {
+// TestRunCLICopyStalledWalkFallsBackToSavedManifest stalls the closing
+// SYNC's walk of the destination past the server's idle timeout, which
+// fails that SYNC. The copy must converge once more on the saved manifest
+// and let verify-meta walk the destination itself.
+func TestRunCLICopyStalledWalkFallsBackToSavedManifest(t *testing.T) {
+	src := t.TempDir()
+	writeSyncVerifyTree(t, src)
+	st := store.NewStore()
+	const idle = time.Second
+	addr := serveCLIDeps(t, st, intftcp.NewRuntimeDeps(st, intftcp.WithRoot(src)), idle)
+	walks := &hookWalk{before: func(n int64) {
+		if n == 1 {
+			time.Sleep(5 * idle)
+		}
+	}}
+	useDestinationWalk(t, walks)
+	dst := filepath.Join(t.TempDir(), "dst")
+	var stderr bytes.Buffer
+	if code := runVerifiedCopy(addr, dst, &stderr, "--verify=meta"); code != 0 {
+		t.Fatalf("copy exit %d:\n%s", code, stderr.String())
+	}
+	out := stderr.String()
+	for _, want := range []string{"sync failed: ", "copy-converge: retrying with the saved manifest", "copy-converge: remote and local converged"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if n := walks.calls.Load(); n != 2 {
+		t.Fatalf("copy walked the destination %d times, want 2 (the stalled SYNC and verify-meta):\n%s", n, out)
+	}
+	if got, want := treeState(t, dst), treeState(t, src); !reflect.DeepEqual(got, want) {
+		t.Fatalf("copy left %v, want %v", got, want)
+	}
+}
+
+// serveCLIDeps serves deps over loopback, waiting at most idle for a peer's
+// next bytes, until the test ends, then closes st.
+func serveCLIDeps(tb testing.TB, st *store.Store, deps intftcp.Deps, idle time.Duration) string {
 	tb.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -474,7 +509,7 @@ func serveCLIDeps(tb testing.TB, st *store.Store, deps intftcp.Deps) string {
 	}
 	served := make(chan error, 1)
 	go func() {
-		served <- intftcp.Serve(ln, intftcp.ServerOptions{Deps: deps, KeepAliveTimeout: time.Minute})
+		served <- intftcp.Serve(ln, intftcp.ServerOptions{Deps: deps, KeepAliveTimeout: idle})
 	}()
 	tb.Cleanup(func() {
 		_ = ln.Close()
@@ -562,7 +597,7 @@ func TestRunCLICopyCacheLoadRestoresServerPageCache(t *testing.T) {
 			want := residencySnapshots(t, src)
 			st := store.NewStore()
 			deps := &restoreDeps{Deps: intftcp.NewRuntimeDeps(st, intftcp.WithRoot(src))}
-			addr := serveCLIDeps(t, st, deps)
+			addr := serveCLIDeps(t, st, deps, time.Minute)
 			dst := filepath.Join(t.TempDir(), "dst")
 			var stderr bytes.Buffer
 			if code := runVerifiedCopy(addr, dst, &stderr, "--verify="+verify, "--cache-load=full"); code != 0 {
@@ -618,32 +653,6 @@ func (w *latencyWalk) walk(root string, fn func(encoding.WalkResult) error) erro
 	})
 }
 
-// writeGenTree creates entries under root, with file contents cut from one
-// 16 KiB buffer.
-func writeGenTree(tb testing.TB, root string, entries []encoding.ManifestEntry) {
-	tb.Helper()
-	content := make([]byte, 16<<10)
-	byID := make(map[int64]string, len(entries))
-	for _, e := range entries {
-		full := filepath.Join(root, filepath.FromSlash(e.Path))
-		byID[int64(e.ID)] = full
-		var err error
-		switch e.Type {
-		case encoding.EntryTypeDir:
-			err = os.Mkdir(full, 0o755)
-		case encoding.EntryTypeSymlink:
-			err = os.Symlink(e.LinkPath, full)
-		case encoding.EntryTypeHard:
-			err = os.Link(byID[e.LinkTarget], full)
-		default:
-			err = os.WriteFile(full, content[:e.Size], 0o644)
-		}
-		if err != nil {
-			tb.Fatal(err)
-		}
-	}
-}
-
 // BenchmarkCopyVerify runs one tx recv copy per op of a generated nested
 // tree of TX_BENCH_COPY_FILES files (default 16Ki, up to 16 KiB each) into
 // an empty destination in the test's temporary directory, then removes the
@@ -688,7 +697,7 @@ func BenchmarkCopyVerify(b *testing.B) {
 	log.SetOutput(io.Discard)
 	server := &latencyWalk{}
 	st := store.NewStore()
-	addr := serveCLIDeps(b, st, intftcp.NewRuntimeDeps(st, intftcp.WithRoot(src), intftcp.WithWalker(server.walk)))
+	addr := serveCLIDeps(b, st, intftcp.NewRuntimeDeps(st, intftcp.WithRoot(src), intftcp.WithWalker(server.walk)), time.Minute)
 	client := &latencyWalk{}
 	prev := destinationWalk
 	destinationWalk = client.walk

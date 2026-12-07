@@ -339,18 +339,18 @@ and files restart from offset zero.
 
 When `--verify` is set to any non-`none` value (including the default `meta`) or
 `--cache-load` is set, `copy` issues a closing `SYNC` to detect drift the server
-tree may have accumulated mid-transfer, repairs any new/changed/removed files the
-response reveals, and retries up to 3 rounds. It fails with
-`remote has not converged` if differences remain after the cap. With
-`--verify meta` or stronger, every round compares against a walk of `LOCAL_DST`
-that runs alongside the server's, so the closing `SYNC` also repairs local
-drift without prompting: it fetches local files that differ and removes local
-files the source lacks. verify-meta then reuses a converged round instead of
-walking `LOCAL_DST` again. With `--cache-load`, round 0 compares against the
-saved manifest instead. A copy into an existing destination whose sync prompt
-is declined skips the closing `SYNC` and verification. With
-`--cache-load`, the closing `SYNC` also carries `cache-map=recv` so the server
-can converge its page cache back to the pre-transfer snapshot.
+tree may have accumulated mid-transfer, and repairs any new, changed, or removed
+files the response reveals, in up to 3 rounds. With `--verify meta` or
+stronger, it also repairs local drift without prompting: it fetches local files
+that differ and removes local files the source lacks. When the rounds run out,
+or a round finds the same differences as the round before, `copy` reports that
+it did not converge, still runs the requested verification, and exits
+nonzero. A copy into an existing destination whose sync prompt is
+declined skips the closing `SYNC` and verification. With `--cache-load`, the
+closing `SYNC` carries `cache-map=recv` so the server can converge its page
+cache back to the pre-transfer snapshot. See
+[Verification](../arch/VERIFICATION.md) for how the closing `SYNC` and
+verify-meta share a walk of `LOCAL_DST`.
 
 A file the server reports changed while being sent is marked to fetch again:
 the closing `SYNC` fetches it in the same run, `copy --verify none` exits 1

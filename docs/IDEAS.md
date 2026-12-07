@@ -18,7 +18,10 @@ instead of widening the current change; remove an entry when it ships.
 - **A stalled destination walk fails a streamed SYNC.** The client writes
   its walk into the SYNC body, and `filepath.WalkDir` reads a whole
   directory before yielding any of it, so a directory read longer than the
-  server's idle timeout ends the request with a broken pipe. Empty
+  server's idle timeout ends the request with a broken pipe. A copy's
+  closing SYNC then converges once more on the saved manifest, at the cost
+  of a second walk in verify-meta, though a later round of that retry walks
+  again and can stall the same way; `tx recv sync` fails. Empty
   non-terminal FX/1 frames, sent after the first data frame, could keep
   the body alive, or the client could buffer the walk when it stalls.
 - **A destination that cannot hold metadata refetches once.** A sync round
@@ -219,6 +222,15 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Performance
 
+- **`runSync` loads the saved manifest for its header.** It decodes the
+  whole `.tx/` server manifest to read a few header fields, even when the
+  caller already loaded it as `initialOldManifest`. It could take the header
+  from that manifest, or read only the header.
+- **A closing SYNC that repairs only non-file entries walks twice.** When a
+  live-walk round's only work is directories, symlinks, or hard links, it
+  repairs them and returns without a confirming round, so verify-meta walks
+  the destination again. The round could record its manifest as the
+  converged view once every repair applied.
 - **A copy into an existing destination walks it twice.** With `--verify
   meta`, the data phase's sync ends on a round that converged on a walk of
   the destination, then the closing SYNC walks it again. Passing the data

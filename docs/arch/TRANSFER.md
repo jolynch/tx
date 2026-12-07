@@ -130,7 +130,7 @@ walks its destination, it writes each entry into the SYNC body as the walk
 produces it, so the two walks run at the same time. A copy's closing SYNC
 walks the destination when `--verify` checks metadata and `--cache-load` is
 off, and verify-meta reuses the round that converged instead of walking
-again; otherwise it sends the saved manifest.
+again; otherwise its round 0 sends the saved manifest.
 
 ```mermaid
 sequenceDiagram
