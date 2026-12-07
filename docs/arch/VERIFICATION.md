@@ -25,7 +25,7 @@ The CLI reports post-copy verification with bracketed statuses:
 `copy` runs metadata verification by default with `--verify meta`.
 
 The client rebuilds a local manifest view of `LOCAL_DST` and compares it to the
-server manifest captured during transfer. It checks:
+server's manifest. It checks:
 
 - regular files: size, nanosecond mtime, and mode bits
 - hardlinks: mode bits and link target identity
@@ -50,6 +50,28 @@ copy-verify-meta: [ok] total=<n> files=<n> hardlinks=<n> symlinks=<n> dirs=<n>
 
 Metadata verification catches truncated writes, missing files, permission drift,
 and link-target drift without rereading file contents.
+
+The comparison usually happens in the copy's closing `SYNC`. With
+`--verify meta` or stronger, each round writes a walk of `LOCAL_DST` into its
+`SYNC` body while the server walks the source, and repairs what differs. A
+round that finds nothing to do has made the comparison above against the
+source as it is now, so verify-meta reuses it: it does not walk `LOCAL_DST`
+again, and it checks directories and samples data against that round's
+manifest. With `--cache-load`, which needs the saved manifest's page-cache
+snapshots, round 0 sends that manifest instead (unless files changed on the
+source while being sent). When that round converges, verify-meta walks
+`LOCAL_DST` and compares it to the saved manifest; when a later round, which
+walks `LOCAL_DST`, converges, verify-meta reuses that round as above. A
+copy into an existing destination whose sync prompt the user declines ends
+there, with no closing `SYNC` or verification, and removes its `.tx/` state.
+
+A closing `SYNC` stops after 3 rounds, or when a round finds the same
+differences as the round before, with the same source entries and no file
+marked changed while being sent in between, as when `LOCAL_DST` cannot keep a
+file's mode or mtime. The copy then still runs verify-meta, and data
+verification when requested, and exits with the `SYNC`'s failure code. A closing `SYNC` that
+fails for another reason, such as a lost connection, ends the copy without
+verifying.
 
 ### Sources that change during a copy
 

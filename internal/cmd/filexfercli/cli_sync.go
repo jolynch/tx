@@ -60,6 +60,52 @@ type syncArgs struct {
 	// "sync"; copy's end-of-transfer call sets "copy-converge" so the
 	// origin is clear.
 	logPrefix string
+	// outcome, when non-nil, receives what the run proved about the target.
+	outcome *syncOutcome
+}
+
+// syncOutcome is what a successful runSync learned about the target.
+type syncOutcome struct {
+	// liveMatch is the server manifest of a round that converged against a
+	// walk of the target taken during that round, so the target matched it
+	// entry for entry, by the comparison verify-meta makes. It is nil when
+	// the run ended otherwise: on a saved prior manifest, without
+	// converging, or with an error.
+	liveMatch *tx.Manifest
+	// declined is set when the user answered no at the prompt, leaving the
+	// target as it was.
+	declined bool
+	// notConverged is set when the rounds kept finding differences: they
+	// ran out, or one found the same differences as the round before.
+	notConverged bool
+}
+
+// syncDifferences lists a round's new, stale, and removed paths, sorted,
+// so consecutive rounds can be compared. A new or stale path carries its
+// source entry's type, size, mtime, mode, symlink path, and hard link
+// target, so a file that changed on the source between rounds is not a
+// repeat. targets maps the manifest's hard link target IDs to their paths
+// (hardLinkTargets), since each manifest numbers its entries afresh.
+func syncDifferences(newFiles, staleFiles []tx.ManifestEntry, rmPaths []string, targets map[uint64]string) []string {
+	out := make([]string, 0, len(newFiles)+len(staleFiles)+len(rmPaths))
+	key := func(op string, e tx.ManifestEntry) string {
+		var target string
+		if e.Type == encoding.EntryTypeHard && e.LinkTarget >= 0 {
+			target = targets[uint64(e.LinkTarget)]
+		}
+		return fmt.Sprintf("%s%s\x00%d %d %d %d %q %q", op, e.Path, e.Type, e.Size, e.Mtime, e.Mode, target, e.LinkPath)
+	}
+	for _, e := range newFiles {
+		out = append(out, key("+", e))
+	}
+	for _, e := range staleFiles {
+		out = append(out, key("~", e))
+	}
+	for _, p := range rmPaths {
+		out = append(out, "-"+p)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func confirmSyncProceed(stderr io.Writer, newCount int, staleCount int, rmCount int) bool {
@@ -211,6 +257,10 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 		return 1
 	}
 
+	var (
+		lastDifferences []string
+		lastMarks       int64
+	)
 	for round := 0; round < maxSyncRounds; round++ {
 		if stopOnSyncFailure() {
 			return 1
@@ -329,13 +379,35 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 				}
 				fmt.Fprintf(stderr, "%s: reapplied the root directory's mode and mtime\n", logPrefix)
 			}
+			if oldEntries != nil && cfg.outcome != nil {
+				cfg.outcome.liveMatch = newManifest
+			}
 			fmt.Fprintf(stderr, "%s: remote and local converged, nothing to do\n", logPrefix)
 			return 0
 		}
 
+		// A round that finds exactly what the last one repaired made no
+		// progress, as when the target cannot keep a file's mode or mtime;
+		// another round would download the same files again. A file marked
+		// changed while being sent (a chown, say) can keep its manifest
+		// entry, so a round after any such mark is never a repeat.
+		differences := syncDifferences(newFiles, staleFiles, rmPaths, match.remoteTargets)
+		marks := cfg.sourceChanges.count()
+		if round > 0 && marks == lastMarks && slices.Equal(differences, lastDifferences) {
+			if cfg.outcome != nil {
+				cfg.outcome.notConverged = true
+			}
+			fmt.Fprintf(stderr, "%s: round %d found the same %d differences as round %d; stopping\n", logPrefix, round, len(differences), round-1)
+			return 1
+		}
+		lastDifferences, lastMarks = differences, marks
+
 		// Prompt for confirmation on the first round only.
 		if round == 0 && !cfg.yes && !cfg.skipWrite {
 			if !confirmSyncProceed(stderr, len(newFiles), len(staleFiles), len(rmPaths)) {
+				if cfg.outcome != nil {
+					cfg.outcome.declined = true
+				}
 				return 0
 			}
 		}
@@ -600,6 +672,9 @@ func runSync(serverURL string, cfg syncArgs, stdout io.Writer, stderr io.Writer)
 
 	if stopOnSyncFailure() {
 		return 1
+	}
+	if cfg.outcome != nil {
+		cfg.outcome.notConverged = true
 	}
 	fmt.Fprintf(stderr, "%s: remote has not converged after %d sync rounds\n", logPrefix, maxSyncRounds)
 	return 1

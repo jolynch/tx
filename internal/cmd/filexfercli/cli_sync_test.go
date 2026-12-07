@@ -814,3 +814,84 @@ func TestRunCLICopySyncHardLinksRenumbered(t *testing.T) {
 		})
 	}
 }
+
+// TestSyncDifferences checks the key that tells runSync a round repeated
+// the last one: the order of entries does not matter, nor does an entry's
+// ID, which each manifest numbers anew, so a hard link compares by its
+// target's path; any change to a new or stale entry's source attributes
+// does, as does the kind of difference; removed paths compare by path
+// alone.
+func TestSyncDifferences(t *testing.T) {
+	file := tx.ManifestEntry{Type: encoding.EntryTypeFile, ID: 3, Size: 10, Mtime: 100, Mode: 0o644, Path: "d/f", LinkTarget: -1}
+	link := tx.ManifestEntry{Type: encoding.EntryTypeSymlink, ID: 4, Mtime: 100, Mode: 0o777, Path: "d/l", LinkTarget: -1, LinkPath: "f"}
+	hard := tx.ManifestEntry{Type: encoding.EntryTypeHard, ID: 5, Size: 10, Mtime: 100, Mode: 0o644, Path: "d/h", LinkTarget: 3}
+	targets := map[uint64]string{3: "d/f"}
+	base := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, targets)
+
+	if got := syncDifferences([]tx.ManifestEntry{hard, link, file}, []tx.ManifestEntry{hard, file}, []string{"b", "a"}, targets); !slices.Equal(got, base) {
+		t.Fatalf("reordered differences %q, want %q", got, base)
+	}
+	// The next manifest numbers every entry differently; the hard link's
+	// target keeps its path under its new ID.
+	renumbered, relinked, rehard := file, link, hard
+	renumbered.ID, relinked.ID, rehard.ID, rehard.LinkTarget = 30, 40, 50, 30
+	renumbered.PageCache = []byte{1}
+	renumberedTargets := map[uint64]string{30: "d/f"}
+	if got := syncDifferences([]tx.ManifestEntry{renumbered, relinked, rehard}, []tx.ManifestEntry{renumbered, rehard}, []string{"a", "b"}, renumberedTargets); !slices.Equal(got, base) {
+		t.Fatalf("renumbered differences %q, want %q", got, base)
+	}
+	// A LinkTarget on an entry that is not a hard link is not an attribute.
+	stray := file
+	stray.LinkTarget = 7
+	if got := syncDifferences([]tx.ManifestEntry{stray, link, hard}, []tx.ManifestEntry{stray, hard}, []string{"a", "b"}, targets); !slices.Equal(got, base) {
+		t.Fatalf("a file's LinkTarget changed the differences: %q, want %q", got, base)
+	}
+	// A hard link retargeted to another path differs, new or stale, whether
+	// its target ID changed or not.
+	for name, retarget := range map[string]struct {
+		id      int64
+		targets map[uint64]string
+	}{
+		"same-id":  {3, map[uint64]string{3: "d/g"}},
+		"other-id": {8, map[uint64]string{3: "d/f", 8: "d/g"}},
+	} {
+		moved := hard
+		moved.LinkTarget = retarget.id
+		if got := syncDifferences([]tx.ManifestEntry{file, link, moved}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, retarget.targets); slices.Equal(got, base) {
+			t.Errorf("new hard link retargeted (%s), differences still %q", name, got)
+		}
+		if got := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{file, moved}, []string{"a", "b"}, retarget.targets); slices.Equal(got, base) {
+			t.Errorf("stale hard link retargeted (%s), differences still %q", name, got)
+		}
+	}
+
+	for name, change := range map[string]func(e *tx.ManifestEntry){
+		"type":      func(e *tx.ManifestEntry) { e.Type = encoding.EntryTypeDir },
+		"size":      func(e *tx.ManifestEntry) { e.Size++ },
+		"mtime":     func(e *tx.ManifestEntry) { e.Mtime++ },
+		"mode":      func(e *tx.ManifestEntry) { e.Mode = 0o600 },
+		"link-path": func(e *tx.ManifestEntry) { e.LinkPath = "g" },
+		"path":      func(e *tx.ManifestEntry) { e.Path = "d/g" },
+	} {
+		changed := file
+		change(&changed)
+		if got := syncDifferences([]tx.ManifestEntry{changed, link, hard}, []tx.ManifestEntry{file, hard}, []string{"a", "b"}, targets); slices.Equal(got, base) {
+			t.Errorf("new entry's %s changed, differences still %q", name, got)
+		}
+		if got := syncDifferences([]tx.ManifestEntry{file, link, hard}, []tx.ManifestEntry{changed, hard}, []string{"a", "b"}, targets); slices.Equal(got, base) {
+			t.Errorf("stale entry's %s changed, differences still %q", name, got)
+		}
+	}
+
+	// The same entry new in one round and stale in the next is not a
+	// repeat, and a removed path never equals an entry at that path.
+	if slices.Equal(syncDifferences([]tx.ManifestEntry{file}, nil, nil, nil), syncDifferences(nil, []tx.ManifestEntry{file}, nil, nil)) {
+		t.Fatal("a new entry and the same entry stale compare equal")
+	}
+	if slices.Equal(syncDifferences(nil, nil, []string{"d/f"}, nil), syncDifferences([]tx.ManifestEntry{file}, nil, nil, nil)) {
+		t.Fatal("a removed path equals a new entry at that path")
+	}
+	if got := syncDifferences(nil, nil, []string{"a", "c"}, nil); slices.Equal(got, syncDifferences(nil, nil, []string{"a", "b"}, nil)) {
+		t.Fatalf("different removed paths compare equal: %q", got)
+	}
+}

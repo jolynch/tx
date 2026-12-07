@@ -323,7 +323,9 @@ Behavior:
   link target) for unchanged files, and resumes downloads from their last
   acknowledged offsets
 - if `LOCAL_DST` already exists, `copy` switches to sync mode and applies the
-  delta needed to converge the local tree to the remote tree
+  delta needed to converge the local tree to the remote tree, in up to 3
+  rounds; it stops early when a round finds the same differences, with the
+  same source entries, as the round before
 - `--clean` removes both `LOCAL_DST` and the `.tx/<dst>/` state directory before
   starting, forcing a fresh transfer with no resume
 - `--skip-write` requires `--verify none`; `--skip-fetch` allows only `none` or
@@ -340,6 +342,13 @@ When `--verify` is set to any non-`none` value (including the default `meta`) or
 tree may have accumulated mid-transfer, repairs any new/changed/removed files the
 response reveals, and retries up to 3 rounds. It fails with
 `remote has not converged` if differences remain after the cap. With
+`--verify meta` or stronger, every round compares against a walk of `LOCAL_DST`
+that runs alongside the server's, so the closing `SYNC` also repairs local
+drift without prompting: it fetches local files that differ and removes local
+files the source lacks. verify-meta then reuses a converged round instead of
+walking `LOCAL_DST` again. With `--cache-load`, round 0 compares against the
+saved manifest instead. A copy into an existing destination whose sync prompt
+is declined skips the closing `SYNC` and verification. With
 `--cache-load`, the closing `SYNC` also carries `cache-map=recv` so the server
 can converge its page cache back to the pre-transfer snapshot.
 

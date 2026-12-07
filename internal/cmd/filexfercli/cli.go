@@ -286,13 +286,17 @@ func manifestHeaderOf(meta *tx.Manifest) *tx.Manifest {
 	}
 }
 
+// destinationWalk is the walk localDirEntries uses when given none: the
+// filesystem. Tests replace it to count or perturb destination walks.
+var destinationWalk encoding.Walker = encoding.WalkManifestEntries
+
 // localDirEntries returns a source that walks targetDir with walk (nil
-// means the filesystem) and yields each entry, in the shape
+// means destinationWalk) and yields each entry, in the shape
 // tx.SyncManifestRequest.OldEntries takes. A missing targetDir yields
 // nothing.
 func localDirEntries(walk encoding.Walker, targetDir string) func(yield func(tx.ManifestEntry) error) error {
 	if walk == nil {
-		walk = encoding.WalkManifestEntries
+		walk = destinationWalk
 	}
 	return func(yield func(tx.ManifestEntry) error) error {
 		if _, err := os.Stat(targetDir); os.IsNotExist(err) {

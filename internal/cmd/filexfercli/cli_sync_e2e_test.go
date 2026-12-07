@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -449,4 +450,308 @@ func TestRunSyncOverlapsWalksOnNestedTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncOnce(t)
+}
+
+// hookWalk is the filesystem walk, counting its walks and running before,
+// when set, with the walk's number ahead of each walk.
+type hookWalk struct {
+	calls  atomic.Int64
+	before func(n int64)
+}
+
+func (w *hookWalk) walk(root string, fn func(encoding.WalkResult) error) error {
+	n := w.calls.Add(1)
+	if w.before != nil {
+		w.before(n)
+	}
+	return encoding.WalkManifestEntries(root, fn)
+}
+
+// writeSyncVerifyTree writes a small source tree: four files under d/, one
+// at the root, and a symlink.
+func writeSyncVerifyTree(t *testing.T, src string) {
+	t.Helper()
+	for i := range 4 {
+		writeLocalTestFile(t, filepath.Join(src, fmt.Sprintf("d/f%d.txt", i)), []byte(fmt.Sprintf("file %d", i)))
+	}
+	writeLocalTestFile(t, filepath.Join(src, "top.txt"), []byte("top"))
+	if err := os.Symlink("top.txt", filepath.Join(src, "link")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunSyncOutcome checks what runSync records in its outcome: no
+// liveMatch when round 0 converges on a supplied prior manifest; only
+// notConverged when the rounds repeat or run out; the converging round's
+// manifest when the source changes again between rounds, or a file is
+// marked changed while being sent with its entry unchanged; only declined
+// when the user answers no; and the converging round's manifest when a
+// round converges on a walk after a round that downloaded.
+func TestRunSyncOutcome(t *testing.T) {
+	newEnv := func(t *testing.T, server *hookWalk) (src, dst, addr string) {
+		src = t.TempDir()
+		writeSyncVerifyTree(t, src)
+		var walk encoding.Walker
+		if server != nil {
+			walk = server.walk
+		}
+		addr = startCLISyncServer(t, src, walk, false)
+		dst = filepath.Join(t.TempDir(), "dst")
+		copyForSync(t, addr, src, dst, "--verify=none")
+		return src, dst, addr
+	}
+	run := func(addr, dst string, prior *tx.Manifest, walks *hookWalk, yes bool) (int, *syncOutcome, string) {
+		outcome := &syncOutcome{}
+		var stderr bytes.Buffer
+		code := runSync(addr, syncArgs{
+			sourceDir: "/", targetDir: dst, noSync: true, yes: yes,
+			probeBytes: defaultCLIProbeBytes, walk: walks.walk,
+			initialOldManifest: prior, logPrefix: "copy-converge", outcome: outcome,
+		}, io.Discard, &stderr)
+		return code, outcome, stderr.String()
+	}
+
+	t.Run("saved", func(t *testing.T) {
+		_, dst, addr := newEnv(t, nil)
+		prior, err := scanLocalDir(dst, &tx.Manifest{TransferID: "copied", Root: "/", Mode: tx.LoadStrategyFast, LinkMbps: 1000, Concurrency: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		walks := &hookWalk{}
+		code, outcome, stderr := run(addr, dst, prior, walks, true)
+		if code != 0 || !strings.Contains(stderr, "converged, nothing to do") {
+			t.Fatalf("runSync exit %d:\n%s", code, stderr)
+		}
+		if n := walks.calls.Load(); n != 0 {
+			t.Fatalf("runSync walked the destination %d times, want 0:\n%s", n, stderr)
+		}
+		if *outcome != (syncOutcome{}) {
+			t.Fatalf("outcome = %+v after converging on a supplied manifest, want zero", *outcome)
+		}
+	})
+
+	// In "repeat" the destination cannot keep top.txt's mode: it resets
+	// before every walk, so round 1 finds round 0's differences against an
+	// unchanged source entry. In "source-changes" top.txt changes on the
+	// source before every walk, so no round repeats the last one and the
+	// rounds run out.
+	for _, tc := range []struct {
+		name          string
+		sourceChanges bool
+		wantMsg       string
+		rounds        int64
+	}{
+		{name: "repeat", wantMsg: "round 1 found the same 1 differences as round 0; stopping", rounds: 2},
+		{name: "source-changes", sourceChanges: true, wantMsg: "has not converged after 3 sync rounds", rounds: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &hookWalk{}
+			src, dst, addr := newEnv(t, server)
+			walks := &hookWalk{}
+			if tc.sourceChanges {
+				server.before = func(n int64) {
+					if err := os.WriteFile(filepath.Join(src, "top.txt"), []byte(strings.Repeat("y", int(n))), 0o644); err != nil {
+						t.Error(err)
+					}
+				}
+			} else {
+				walks.before = func(int64) {
+					if err := os.Chmod(filepath.Join(dst, "top.txt"), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			code, outcome, stderr := run(addr, dst, nil, walks, true)
+			if code != 1 || !strings.Contains(stderr, tc.wantMsg) {
+				t.Fatalf("runSync exit %d, want 1 with %q:\n%s", code, tc.wantMsg, stderr)
+			}
+			if n := walks.calls.Load(); n != tc.rounds {
+				t.Fatalf("runSync ran %d rounds, want %d:\n%s", n, tc.rounds, stderr)
+			}
+			if want := (syncOutcome{notConverged: true}); *outcome != want {
+				t.Fatalf("outcome = %+v, want %+v", *outcome, want)
+			}
+		})
+	}
+
+	// A file that changes on the source again after round 0 fetched it, as
+	// one that changed while being sent does, shows up in round 1 with new
+	// attributes. That is progress, not a repeat: round 1 fetches it again
+	// and round 2 converges.
+	t.Run("source-changes-once", func(t *testing.T) {
+		server := &hookWalk{}
+		src, dst, addr := newEnv(t, server)
+		top := filepath.Join(src, "top.txt")
+		writeLocalTestFile(t, top, []byte("changed once"))
+		base := server.calls.Load()
+		server.before = func(n int64) {
+			if n != base+2 {
+				return
+			}
+			if err := os.WriteFile(top, []byte("changed twice, and longer"), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		walks := &hookWalk{}
+		code, outcome, stderr := run(addr, dst, nil, walks, true)
+		if code != 0 {
+			t.Fatalf("runSync exit %d, want 0:\n%s", code, stderr)
+		}
+		if n := walks.calls.Load(); n != 3 {
+			t.Fatalf("runSync ran %d rounds, want 3:\n%s", n, stderr)
+		}
+		for _, round := range []string{"0", "1"} {
+			if !regexp.MustCompile(`sync-delta\[` + round + `\]: new\[ *0 \(0 B\)\] stale\[ *1 `).MatchString(stderr) {
+				t.Fatalf("round %s did not find top.txt stale:\n%s", round, stderr)
+			}
+		}
+		if outcome.notConverged || outcome.declined || outcome.liveMatch == nil {
+			t.Fatalf("outcome = %+v, want only liveMatch:\n%s", *outcome, stderr)
+		}
+		if got, want := treeState(t, dst), treeState(t, src); !reflect.DeepEqual(got, want) {
+			t.Fatalf("sync left %v, want %v\n%s", got, want, stderr)
+		}
+	})
+
+	// A file the server reports changed while being sent can keep its
+	// manifest entry, as after a chown, which moves only its ctime. Round 1
+	// then finds round 0's differences exactly, but the mark is progress:
+	// round 1 fetches the file again and round 2 converges.
+	t.Run("marked-while-sent", func(t *testing.T) {
+		payload := []byte("hello")
+		entry := buildTestManifestEntry(1, int64(len(payload)), 100, 0o644, "a.txt")
+		var sends atomic.Int64
+		srv := newFTCPTestServer(t, func(req intftcp.Request, out io.Writer) error {
+			switch req.Verb {
+			case intftcp.VerbPROBE:
+				return writeCLIProbeResponse(req, out)
+			case intftcp.VerbSYNC:
+				return writeSyncResponse(out, fmt.Sprintf("txsync-marked-%d", sends.Load()), []string{entry}, nil)
+			case intftcp.VerbSEND:
+				// Only the first send reports a change; its metadata matches
+				// the manifest entry either way.
+				meta := &tx.FileTrailerMetadata{Size: int64(len(payload)), MtimeNS: 100, Mode: "0644", Changed: sends.Add(1) == 1}
+				_, err := io.WriteString(out, buildCLIFrameWithMetadata(1, payload, 0, meta))
+				return err
+			case intftcp.VerbACK:
+				_, err := io.WriteString(out, "OK\r\n")
+				return err
+			default:
+				return fmt.Errorf("unexpected verb: %v", req.Verb)
+			}
+		})
+		defer srv.Close()
+		dst := filepath.Join(t.TempDir(), "dst")
+		writeLocalTestFile(t, filepath.Join(dst, "a.txt"), []byte("stale"))
+		ps, err := newTxState(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ps.StateDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.SaveManifest(ps.ServerManifestPath, &tx.Manifest{
+			TransferID: "copied", Root: "/remote", Mode: tx.LoadStrategyFast, LinkMbps: 1000, Concurrency: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		walks := &hookWalk{}
+		outcome := &syncOutcome{}
+		var stderrBuf bytes.Buffer
+		code := runSync(srv.URL, syncArgs{
+			sourceDir: "/remote", targetDir: dst, noSync: true, yes: true,
+			probeBytes: defaultCLIProbeBytes, walk: walks.walk, outcome: outcome,
+		}, io.Discard, &stderrBuf)
+		stderr := stderrBuf.String()
+		if code != 0 || strings.Contains(stderr, "stopping") {
+			t.Fatalf("runSync exit %d, want 0 without stopping:\n%s", code, stderr)
+		}
+		if n := sends.Load(); n != 2 {
+			t.Fatalf("runSync sent a.txt %d times, want 2:\n%s", n, stderr)
+		}
+		if n := walks.calls.Load(); n != 3 {
+			t.Fatalf("runSync ran %d rounds, want 3:\n%s", n, stderr)
+		}
+		for _, round := range []string{"0", "1"} {
+			if !regexp.MustCompile(`sync-delta\[` + round + `\]: new\[ *0 \(0 B\)\] stale\[ *1 `).MatchString(stderr) {
+				t.Fatalf("round %s did not find a.txt stale:\n%s", round, stderr)
+			}
+		}
+		if !strings.Contains(stderr, "1 file changed on the source while being sent") {
+			t.Fatalf("round 0 did not mark a.txt:\n%s", stderr)
+		}
+		if outcome.notConverged || outcome.declined || outcome.liveMatch == nil {
+			t.Fatalf("outcome = %+v, want only liveMatch:\n%s", *outcome, stderr)
+		}
+		info, err := os.Stat(filepath.Join(dst, "a.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dst, "a.txt")); err != nil || !bytes.Equal(got, payload) || info.ModTime().UnixNano() != 100 {
+			t.Fatalf("a.txt = %q mtime %d (%v), want %q mtime 100", got, info.ModTime().UnixNano(), err, payload)
+		}
+	})
+
+	t.Run("declined", func(t *testing.T) {
+		src, dst, addr := newEnv(t, nil)
+		writeLocalTestFile(t, filepath.Join(src, "d/new.txt"), []byte("new"))
+		withSyncPromptTestInput(t, "n\n", true)
+		code, outcome, stderr := run(addr, dst, nil, &hookWalk{}, false)
+		if code != 0 || !strings.Contains(stderr, "aborted") {
+			t.Fatalf("runSync exit %d, want 0 after aborting:\n%s", code, stderr)
+		}
+		if want := (syncOutcome{declined: true}); *outcome != want {
+			t.Fatalf("outcome = %+v, want %+v", *outcome, want)
+		}
+		if _, err := os.Stat(filepath.Join(dst, "d/new.txt")); !os.IsNotExist(err) {
+			t.Fatalf("declined sync fetched d/new.txt: %v", err)
+		}
+	})
+
+	t.Run("live-after-download", func(t *testing.T) {
+		src, dst, addr := newEnv(t, nil)
+		if err := os.Remove(filepath.Join(src, "d/f3.txt")); err != nil {
+			t.Fatal(err)
+		}
+		writeLocalTestFile(t, filepath.Join(src, "d/f1.txt"), []byte("changed, and longer"))
+		walks := &hookWalk{}
+		code, outcome, stderr := run(addr, dst, nil, walks, true)
+		if code != 0 {
+			t.Fatalf("runSync exit %d:\n%s", code, stderr)
+		}
+		if n := walks.calls.Load(); n != 2 {
+			t.Fatalf("runSync walked the destination %d times, want 2:\n%s", n, stderr)
+		}
+		live := outcome.liveMatch
+		if live == nil {
+			t.Fatalf("liveMatch is nil after a round converged on its walk:\n%s", stderr)
+		}
+		ps, err := newTxState(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := tx.LoadManifest(ps.ServerManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if live.TransferID == "" || live.TransferID == saved.TransferID {
+			t.Fatalf("liveMatch transfer %q, want the converging round's, not the downloading round's %q", live.TransferID, saved.TransferID)
+		}
+		local, err := scanLocalDir(dst, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if delta := compareManifestEntries(local, live); len(delta.newFiles)+len(delta.staleFiles)+len(delta.removedPaths) != 0 {
+			t.Fatalf("destination differs from liveMatch: %+v", delta)
+		}
+		var paths []string
+		for _, e := range live.Entries {
+			paths = append(paths, e.Path)
+		}
+		slices.Sort(paths)
+		if want := []string{"d", "d/f0.txt", "d/f1.txt", "d/f2.txt", "link", "top.txt"}; !reflect.DeepEqual(paths, want) {
+			t.Fatalf("liveMatch paths %v, want %v", paths, want)
+		}
+	})
 }

@@ -21,6 +21,22 @@ instead of widening the current change; remove an entry when it ships.
   server's idle timeout ends the request with a broken pipe. Empty
   non-terminal FX/1 frames, sent after the first data frame, could keep
   the body alive, or the client could buffer the walk when it stalls.
+- **A destination that cannot hold metadata refetches once.** A sync round
+  that compares against a walk of the destination, as copy's closing SYNC
+  does under `--verify meta`, downloads a file again whenever its mode or
+  mtime differs. When the destination cannot keep them (a failed metadata
+  apply, or a filesystem without mode bits or with coarse mtimes), the next
+  round finds the same differences and the run stops, after downloading
+  those files a second time. A round could repair only the metadata of a
+  file whose size matches and whose source is unchanged since the saved
+  manifest, or skip files `metadataFailures` recorded.
+- **Some `--cache-load` copies restore no page cache.** The server
+  restores only from the `pc:` snapshots in the old manifest of a closing
+  SYNC's round 0. A copy into an existing destination whose sync has work
+  saves its merged manifest over the TXFER's, and a resumed copy saves the
+  manifest of its refresh SYNC; neither carries snapshots, so the closing
+  SYNC restores nothing. Those SYNCs could request `cache-map=send` and
+  keep the snapshots they return.
 - **A walk holds each directory's whole listing.** `filepath.WalkDir`
   reads and sorts every directory before its first callback, so TXFER and
   SYNC walks hold a directory's full `ReadDir` result, outside the SYNC
@@ -203,6 +219,11 @@ instead of widening the current change; remove an entry when it ships.
 
 ## Performance
 
+- **A copy into an existing destination walks it twice.** With `--verify
+  meta`, the data phase's sync ends on a round that converged on a walk of
+  the destination, then the closing SYNC walks it again. Passing the data
+  phase's `syncOutcome.liveMatch` to verify-meta, and skipping the closing
+  SYNC when the data phase converged moments earlier, would save that walk.
 - **Bound the fsync backlog below the descriptor limit.** Each file queued
   for fdatasync holds a dup'd descriptor, so a slow disk can reach
   `RLIMIT_NOFILE` and fail the next open or dial. Past a fraction of the

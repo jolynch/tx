@@ -127,7 +127,10 @@ A fast sync is the convergence path when the destination already has state. The
 client sends what it believes about the old tree; the server streams a fresh
 manifest plus removals; the client downloads only the delta. When the client
 walks its destination, it writes each entry into the SYNC body as the walk
-produces it, so the two walks run at the same time.
+produces it, so the two walks run at the same time. A copy's closing SYNC
+walks the destination when `--verify` checks metadata and `--cache-load` is
+off, and verify-meta reuses the round that converged instead of walking
+again; otherwise it sends the saved manifest.
 
 ```mermaid
 sequenceDiagram
